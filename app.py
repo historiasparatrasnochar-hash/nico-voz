@@ -1,29 +1,45 @@
 # -*- coding: utf-8 -*-
 """
-NICO-VOZ // Micro-servicio 24/7 de Notas de Voz Paisas con Emocion por Frase y Cadencia Contextual
-Render + Docker + FastAPI + Edge-TTS + FFmpeg (Sincronizado con NICO 5000 V21)
+NICO-VOZ // Micro-servicio 24/7 de Notas de Voz Paisas + Puente WhatsApp <-> Cerebro NICO 5000
+Render + Docker + FastAPI + Edge-TTS + FFmpeg
 """
 
 import asyncio
 import base64
+from collections import OrderedDict
+import hashlib
 import hmac
+import json
+import logging
 import os
 import random
 import re
 import subprocess
 import tempfile
-from typing import Dict, List, Optional, Tuple
+import threading
+import time
+import urllib.error
+import urllib.request
+from typing import Any, Dict, List, Optional, Tuple
 
 import edge_tts
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Query, Request
+from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel
 
-SERVICE_VERSION = "1.3.0"
+SERVICE_VERSION = "1.4.0"
 app = FastAPI(title="NICO-VOZ PAISA", version=SERVICE_VERSION)
+
+wa_logger = logging.getLogger("nico_voz.whatsapp")
+if not wa_logger.handlers:
+    logging.basicConfig(level=logging.INFO)
 
 VOICE_SECRET = os.environ.get("VOICE_SECRET", "").strip()
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 BREATH_ASSET_PATH = os.path.join(BASE_DIR, "respiro_suave.ogg")
+
+_WA_DEDUP_LOCK = threading.Lock()
+_WA_SEEN_IDS: "OrderedDict[str, float]" = OrderedDict()
 
 CATALOGO_VOCES: Dict[str, List[str]] = {
     "female": [
@@ -118,10 +134,7 @@ def detect_turn_mode(raw_text: str, explicit_mode: Optional[str] = None) -> str:
 
 
 def clean_voice_text(text: str) -> str:
-    """
-    Limpia texto para sintesis natural colombiana sin leer etiquetas ni simbolos tecnicos.
-    Bloquea cualquier etiqueta residual {{cue:*}} / {{pause:*}} antes de llegar a Edge-TTS.
-    """
+    """Limpia texto para sintesis natural colombiana sin leer etiquetas ni simbolos tecnicos."""
     raw = str(text or "")
     raw = re.sub(r"```[\s\S]*?```", " ", raw)
     raw = _ANY_BRACES_RE.sub(" ", raw)
@@ -176,11 +189,7 @@ def prosodia_por_frase(
     total: int,
     mode: str = "chat_mode",
 ) -> Tuple[str, str]:
-    """
-    Ajusta ritmo y tono de forma suave segun la intencion emocional de cada frase
-    para evitar lectura plana sin deformar el timbre natural.
-    En `close_mode` mantiene el tono firme y limpio para cifras y confirmaciones.
-    """
+    """Ajusta ritmo y tono de forma suave segun la intencion emocional de cada frase."""
     p_low = phrase.lower()
     r_delta = 0
     p_delta = 0
@@ -243,7 +252,6 @@ def _safe_remove(path: str) -> None:
 
 
 def _build_silence_ogg(out_path: str, duration_s: float) -> bool:
-    """Genera una micro-pausa natural silenciosa en Opus para separar frases con ritmo humano."""
     try:
         dur = max(0.08, min(0.50, float(duration_s)))
         proc = subprocess.run(
@@ -416,7 +424,6 @@ def _concat_opus_files(segment_files: List[str], final_ogg: str) -> bool:
 async def _synth_phrase_opus_async(
     phrase: str, voice_id: str, rate: str, pitch: str, is_female: bool, out_ogg: str
 ) -> Tuple[bool, str]:
-    """Sintetiza una frase con reintento + respaldo neutro sin bloquear el event loop de FastAPI."""
     fallback_id = FALLBACK_VOICE["female" if is_female else "male"]
     candidates = [voice_id] if voice_id == fallback_id else [voice_id, fallback_id]
 
@@ -480,7 +487,6 @@ async def synthesize_voice(
     base_rate = _parse_rate_num(req.rate, 4)
     base_pitch = _parse_pitch_num(req.pitch, 0)
 
-    # Regla de oro: en `close_mode` (precios COP, stock, confirmacion) CERO respiros/cues
     if turn_mode == "close_mode":
         prob = 0.0
         pause_s = 0.12
@@ -575,34 +581,24 @@ async def synthesize_voice(
         _safe_remove(final_ogg)
 
 
-if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run("app:app", host="0.0.0.0", port=int(os.environ.get("PORT", "8000")))
-
 # ==============================================================================
-# WEBHOOK WHATSAPP CLOUD API (META -> RENDER -> NICO 5000)
-# Pegar al final de nico-voz/app.py (antes de `if __name__ == "__main__":` si existe)
+# WEBHOOK WHATSAPP CLOUD API (META -> RENDER -> APPS SCRIPT NICO 5000 -> META)
 # ==============================================================================
-
-import hashlib
-import hmac
-import json
-import logging
-import os
-import urllib.error
-import urllib.request
-from typing import Any, Dict, Optional
-
-from fastapi import BackgroundTasks, HTTPException, Query, Request
-from fastapi.responses import JSONResponse, PlainTextResponse
-
-wa_logger = logging.getLogger("nico_voz.whatsapp")
-if not wa_logger.handlers:
-    logging.basicConfig(level=logging.INFO)
-
 
 def _get_wa_env(name: str, default: str = "") -> str:
     return os.getenv(name, default).strip()
+
+
+def _is_wa_duplicate(msg_id: str) -> bool:
+    if not msg_id:
+        return False
+    with _WA_DEDUP_LOCK:
+        if msg_id in _WA_SEEN_IDS:
+            return True
+        _WA_SEEN_IDS[msg_id] = time.time()
+        while len(_WA_SEEN_IDS) > 500:
+            _WA_SEEN_IDS.popitem(last=False)
+        return False
 
 
 def _verify_meta_signature(raw_body: bytes, signature_header: Optional[str]) -> bool:
@@ -621,6 +617,102 @@ def _verify_meta_signature(raw_body: bytes, signature_header: Optional[str]) -> 
     return hmac.compare_digest(received_sig, expected_sig)
 
 
+def _download_whatsapp_media_b64(media_id: str) -> Tuple[Optional[str], Optional[str]]:
+    """Descarga un audio o imagen de WhatsApp Cloud API y lo devuelve en Base64."""
+    token = _get_wa_env("WHATSAPP_TOKEN")
+    api_version = _get_wa_env("WHATSAPP_API_VERSION", "v21.0")
+    if not token or not media_id:
+        return None, None
+
+    meta_url = f"[https://graph.facebook.com/](https://graph.facebook.com/){api_version}/{media_id}"
+    req_meta = urllib.request.Request(
+        url=meta_url,
+        method="GET",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    try:
+        with urllib.request.urlopen(req_meta, timeout=15) as resp:
+            meta = json.loads(resp.read().decode("utf-8", errors="replace"))
+        download_url = meta.get("url")
+        mime_type = str(meta.get("mime_type") or "").split(";")[0].strip() or None
+        if not download_url:
+            return None, None
+
+        req_bin = urllib.request.Request(
+            url=download_url,
+            method="GET",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        with urllib.request.urlopen(req_bin, timeout=25) as bin_resp:
+            raw_bytes = bin_resp.read()
+        if not raw_bytes or len(raw_bytes) > 6 * 1024 * 1024:
+            return None, None
+        return base64.b64encode(raw_bytes).decode("ascii"), mime_type
+    except Exception as exc:
+        wa_logger.warning("[WA-MEDIA] Error descargando media %s: %s", media_id, exc)
+        return None, None
+
+
+def _query_nico_brain(
+    sender: str,
+    msg_id: str,
+    sender_name: str,
+    text_body: str,
+    audio_b64: Optional[str] = None,
+    audio_mime: Optional[str] = None,
+    image_b64: Optional[str] = None,
+    image_mime: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Envía el mensaje entrante al cerebro NICO 5000 en Google Apps Script y devuelve su JSON."""
+    brain_url = _get_wa_env("NICO_BRAIN_URL")
+    erp_secret = _get_wa_env("ERP_SECRET")
+
+    if not brain_url or not erp_secret:
+        wa_logger.error("[WA-BRAIN] Faltan NICO_BRAIN_URL o ERP_SECRET en Environment de Render.")
+        return {"ok": False, "error": "missing_brain_config"}
+
+    body = {
+        "secret": erp_secret,
+        "accion": "procesar_whatsapp",
+        "sender": sender,
+        "msg_id": msg_id,
+        "nombre": sender_name,
+        "texto": text_body,
+        "audio_base64": audio_b64,
+        "audio_mime": audio_mime,
+        "imagen_base64": image_b64,
+        "imagen_mime": image_mime,
+    }
+    data = json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(
+        url=brain_url,
+        data=data,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": f"nico-voz/{SERVICE_VERSION}",
+        },
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=50) as resp:
+            raw_resp = resp.read().decode("utf-8", errors="replace").strip()
+            wa_logger.info("[WA-BRAIN] Apps Script (%s): %s", resp.status, raw_resp[:300])
+            try:
+                return json.loads(raw_resp)
+            except json.JSONDecodeError:
+                wa_logger.error("[WA-BRAIN] Respuesta no JSON de Apps Script: %s", raw_resp[:300])
+                return {"ok": False, "error": "non_json_response"}
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")
+        wa_logger.error("[WA-BRAIN] Error HTTP Apps Script (%s): %s", exc.code, err_body[:300])
+        return {"ok": False, "status": exc.code, "error": err_body[:300]}
+    except Exception as exc:
+        wa_logger.exception("[WA-BRAIN] Error de red consultando Apps Script: %s", exc)
+        return {"ok": False, "error": str(exc)}
+
+
 def send_whatsapp_text(to_number: str, message_text: str) -> Dict[str, Any]:
     """Envía un mensaje de texto por WhatsApp Cloud API usando solo stdlib."""
     token = _get_wa_env("WHATSAPP_TOKEN")
@@ -633,13 +725,13 @@ def send_whatsapp_text(to_number: str, message_text: str) -> Dict[str, Any]:
         )
         return {"ok": False, "error": "missing_credentials"}
 
-    url = f"https://graph.facebook.com/{api_version}/{phone_number_id}/messages"
+    url = f"[https://graph.facebook.com/](https://graph.facebook.com/){api_version}/{phone_number_id}/messages"
     body = {
         "messaging_product": "whatsapp",
         "recipient_type": "individual",
         "to": to_number,
         "type": "text",
-        "text": {"preview_url": False, "body": message_text},
+        "text": {"preview_url": False, "body": str(message_text or "")[:3900]},
     }
     data = json.dumps(body).encode("utf-8")
     req = urllib.request.Request(
@@ -687,30 +779,91 @@ def _process_whatsapp_payload(payload: Dict[str, Any]) -> None:
                     status_item.get("recipient_id"),
                 )
 
+            contacts_map: Dict[str, str] = {}
+            for c in value.get("contacts", []):
+                wa_id = str(c.get("wa_id") or "").strip()
+                prof_name = str((c.get("profile") or {}).get("name") or "").strip()
+                if wa_id:
+                    contacts_map[wa_id] = prof_name
+
             for msg in value.get("messages", []):
-                sender = msg.get("from", "")
-                msg_id = msg.get("id", "")
-                msg_type = msg.get("type", "unknown")
+                sender = str(msg.get("from") or "").strip()
+                msg_id = str(msg.get("id") or "").strip()
+                msg_type = str(msg.get("type") or "unknown").strip()
+
+                if not sender or _is_wa_duplicate(msg_id):
+                    continue
+
+                sender_name = contacts_map.get(sender, "")
                 text_body = ""
+                audio_b64: Optional[str] = None
+                audio_mime: Optional[str] = None
+                image_b64: Optional[str] = None
+                image_mime: Optional[str] = None
 
                 if msg_type == "text":
-                    text_body = (msg.get("text") or {}).get("body", "")
+                    text_body = str((msg.get("text") or {}).get("body") or "").strip()
+                elif msg_type == "button":
+                    text_body = str((msg.get("button") or {}).get("text") or "").strip()
+                elif msg_type == "interactive":
+                    inter = msg.get("interactive") or {}
+                    br = inter.get("button_reply") or {}
+                    lr = inter.get("list_reply") or {}
+                    text_body = str(br.get("title") or lr.get("title") or "").strip()
+                elif msg_type == "audio":
+                    audio_id = str((msg.get("audio") or {}).get("id") or "").strip()
+                    if audio_id:
+                        audio_b64, audio_mime = _download_whatsapp_media_b64(audio_id)
+                elif msg_type == "image":
+                    img_obj = msg.get("image") or {}
+                    text_body = str(img_obj.get("caption") or "").strip()
+                    img_id = str(img_obj.get("id") or "").strip()
+                    if img_id:
+                        image_b64, image_mime = _download_whatsapp_media_b64(img_id)
 
                 wa_logger.info(
-                    "[WA-IN] from=%s | id=%s | type=%s | text=%r",
+                    "[WA-IN] from=%s (%s) | id=%s | type=%s | text=%r",
                     sender,
+                    sender_name,
                     msg_id,
                     msg_type,
                     text_body,
                 )
 
-                if auto_echo and sender:
+                if auto_echo:
                     reply = (
                         f"NICO 5000 en línea. Recibí: {text_body}"
                         if text_body
                         else f"NICO 5000 en línea. Recibí un mensaje tipo '{msg_type}'."
                     )
                     send_whatsapp_text(sender, reply)
+                    continue
+
+                if not text_body and not audio_b64 and not image_b64:
+                    continue
+
+                brain_res = _query_nico_brain(
+                    sender=sender,
+                    msg_id=msg_id,
+                    sender_name=sender_name,
+                    text_body=text_body,
+                    audio_b64=audio_b64,
+                    audio_mime=audio_mime,
+                    image_b64=image_b64,
+                    image_mime=image_mime,
+                )
+
+                if brain_res.get("duplicado"):
+                    continue
+
+                reply_text = str(brain_res.get("respuesta_cliente") or "").strip()
+                if reply_text:
+                    send_whatsapp_text(sender, reply_text)
+                elif not brain_res.get("ok"):
+                    send_whatsapp_text(
+                        sender,
+                        "Parce, dame un segundito que me entró un pico de señal. Repetime qué equipo de PlaXebo39 estás buscando y te paso opciones y precio en COP de una.",
+                    )
 
 
 @app.get("/webhook")
@@ -771,3 +924,7 @@ async def whatsapp_webhook_receive(
 
     return JSONResponse(content={"status": "ok"}, status_code=200)
 
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run("app:app", host="0.0.0.0", port=int(os.environ.get("PORT", "8000")))
