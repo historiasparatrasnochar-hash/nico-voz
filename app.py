@@ -578,3 +578,196 @@ async def synthesize_voice(
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run("app:app", host="0.0.0.0", port=int(os.environ.get("PORT", "8000")))
+
+# ==============================================================================
+# WEBHOOK WHATSAPP CLOUD API (META -> RENDER -> NICO 5000)
+# Pegar al final de nico-voz/app.py (antes de `if __name__ == "__main__":` si existe)
+# ==============================================================================
+
+import hashlib
+import hmac
+import json
+import logging
+import os
+import urllib.error
+import urllib.request
+from typing import Any, Dict, Optional
+
+from fastapi import BackgroundTasks, HTTPException, Query, Request
+from fastapi.responses import JSONResponse, PlainTextResponse
+
+wa_logger = logging.getLogger("nico_voz.whatsapp")
+if not wa_logger.handlers:
+    logging.basicConfig(level=logging.INFO)
+
+
+def _get_wa_env(name: str, default: str = "") -> str:
+    return os.getenv(name, default).strip()
+
+
+def _verify_meta_signature(raw_body: bytes, signature_header: Optional[str]) -> bool:
+    """Valida X-Hub-Signature-256 solo si WHATSAPP_APP_SECRET está configurado."""
+    app_secret = _get_wa_env("WHATSAPP_APP_SECRET")
+    if not app_secret:
+        return True
+    if not signature_header or not signature_header.startswith("sha256="):
+        return False
+    received_sig = signature_header.split("=", 1)[1].strip()
+    expected_sig = hmac.new(
+        app_secret.encode("utf-8"),
+        raw_body,
+        hashlib.sha256,
+    ).hexdigest()
+    return hmac.compare_digest(received_sig, expected_sig)
+
+
+def send_whatsapp_text(to_number: str, message_text: str) -> Dict[str, Any]:
+    """Envía un mensaje de texto por WhatsApp Cloud API usando solo stdlib."""
+    token = _get_wa_env("WHATSAPP_TOKEN")
+    phone_number_id = _get_wa_env("PHONE_NUMBER_ID")
+    api_version = _get_wa_env("WHATSAPP_API_VERSION", "v21.0")
+
+    if not token or not phone_number_id:
+        wa_logger.error(
+            "[WA-SEND] Faltan WHATSAPP_TOKEN o PHONE_NUMBER_ID en Environment de Render."
+        )
+        return {"ok": False, "error": "missing_credentials"}
+
+    url = f"https://graph.facebook.com/{api_version}/{phone_number_id}/messages"
+    body = {
+        "messaging_product": "whatsapp",
+        "recipient_type": "individual",
+        "to": to_number,
+        "type": "text",
+        "text": {"preview_url": False, "body": message_text},
+    }
+    data = json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(
+        url=url,
+        data=data,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        },
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            resp_body = resp.read().decode("utf-8", errors="replace")
+            wa_logger.info("[WA-SEND] Respuesta Meta (%s): %s", resp.status, resp_body)
+            return {"ok": True, "status": resp.status, "body": resp_body}
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")
+        wa_logger.error("[WA-SEND] Error HTTP Meta (%s): %s", exc.code, err_body)
+        return {"ok": False, "status": exc.code, "error": err_body}
+    except Exception as exc:
+        wa_logger.exception("[WA-SEND] Error de red enviando a Meta: %s", exc)
+        return {"ok": False, "error": str(exc)}
+
+
+def _process_whatsapp_payload(payload: Dict[str, Any]) -> None:
+    """Procesa eventos entrantes en segundo plano sin bloquear el 200 OK a Meta."""
+    auto_echo = _get_wa_env("WHATSAPP_AUTO_ECHO", "false").lower() in (
+        "1",
+        "true",
+        "yes",
+        "si",
+    )
+
+    for entry in payload.get("entry", []):
+        for change in entry.get("changes", []):
+            value = change.get("value", {})
+
+            for status_item in value.get("statuses", []):
+                wa_logger.info(
+                    "[WA-STATUS] id=%s status=%s recipient=%s",
+                    status_item.get("id"),
+                    status_item.get("status"),
+                    status_item.get("recipient_id"),
+                )
+
+            for msg in value.get("messages", []):
+                sender = msg.get("from", "")
+                msg_id = msg.get("id", "")
+                msg_type = msg.get("type", "unknown")
+                text_body = ""
+
+                if msg_type == "text":
+                    text_body = (msg.get("text") or {}).get("body", "")
+
+                wa_logger.info(
+                    "[WA-IN] from=%s | id=%s | type=%s | text=%r",
+                    sender,
+                    msg_id,
+                    msg_type,
+                    text_body,
+                )
+
+                if auto_echo and sender:
+                    reply = (
+                        f"NICO 5000 en línea. Recibí: {text_body}"
+                        if text_body
+                        else f"NICO 5000 en línea. Recibí un mensaje tipo '{msg_type}'."
+                    )
+                    send_whatsapp_text(sender, reply)
+
+
+@app.get("/webhook")
+def whatsapp_webhook_verify(
+    hub_mode: Optional[str] = Query(default=None, alias="hub.mode"),
+    hub_verify_token: Optional[str] = Query(default=None, alias="hub.verify_token"),
+    hub_challenge: Optional[str] = Query(default=None, alias="hub.challenge"),
+):
+    """Reto GET inicial de Meta para verificar la URL del webhook."""
+    expected_token = _get_wa_env("VERIFY_TOKEN")
+
+    if not expected_token:
+        wa_logger.error(
+            "[WA-VERIFY] VERIFY_TOKEN no está definido en Environment de Render."
+        )
+        raise HTTPException(status_code=403, detail="VERIFY_TOKEN not configured")
+
+    if (
+        hub_mode == "subscribe"
+        and hub_verify_token is not None
+        and hub_challenge is not None
+        and hmac.compare_digest(hub_verify_token, expected_token)
+    ):
+        wa_logger.info("[WA-VERIFY] Webhook verificado correctamente por Meta.")
+        return PlainTextResponse(content=hub_challenge, status_code=200)
+
+    wa_logger.warning(
+        "[WA-VERIFY] Falló verificación (mode=%r, token_present=%s).",
+        hub_mode,
+        bool(hub_verify_token),
+    )
+    raise HTTPException(status_code=403, detail="Verification failed")
+
+
+@app.post("/webhook")
+async def whatsapp_webhook_receive(
+    request: Request,
+    background_tasks: BackgroundTasks,
+):
+    """Recepción POST de eventos de WhatsApp Cloud API con respuesta 200 inmediata."""
+    raw_body = await request.body()
+    signature = request.headers.get("X-Hub-Signature-256")
+
+    if not _verify_meta_signature(raw_body, signature):
+        wa_logger.warning("[WA-POST] Firma X-Hub-Signature-256 inválida.")
+        raise HTTPException(status_code=403, detail="Invalid signature")
+
+    try:
+        payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+    except json.JSONDecodeError:
+        wa_logger.warning("[WA-POST] Body no es JSON válido.")
+        raise HTTPException(status_code=400, detail="Invalid JSON")
+
+    if isinstance(payload, dict) and payload.get("object"):
+        background_tasks.add_task(_process_whatsapp_payload, payload)
+    else:
+        wa_logger.info("[WA-POST] Payload recibido sin campo 'object': %s", payload)
+
+    return JSONResponse(content={"status": "ok"}, status_code=200)
+
