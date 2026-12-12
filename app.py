@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-NICO-CORE v2.0.0 // Motor Multi-Cliente 24/7 (Supabase PostgreSQL + WhatsApp + Telegram + Voz Paisa + Licencias)
+NICO-CORE v2.2.0 // Motor Multi-Cliente 24/7
+(Supabase PostgreSQL + WhatsApp + Telegram + Voz Emocional Single-Pass + Candado de Género Nicole/NICO + Licencias)
 Render + Docker + FastAPI + Edge-TTS + FFmpeg + Psycopg3 + AES-256-GCM
 """
 
@@ -14,7 +15,6 @@ import hmac
 import json
 import logging
 import os
-import random
 import re
 import subprocess
 import tempfile
@@ -32,15 +32,16 @@ import psycopg
 from psycopg.rows import dict_row
 from pydantic import BaseModel
 
-SERVICE_VERSION = "2.0.0"
+SERVICE_VERSION = "2.2.0"
 SERVICE_NAME = "nico-core"
-app = FastAPI(title="NICO-CORE v2.0.0", version=SERVICE_VERSION)
+app = FastAPI(title="NICO-CORE v2.2.0", version=SERVICE_VERSION)
 
 logger = logging.getLogger("nico_core")
 if not logger.handlers:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+ASSETS_VOZ_DIR = os.path.join(BASE_DIR, "assets_voz")
 BREATH_ASSET_PATH = os.path.join(BASE_DIR, "respiro_suave.ogg")
 
 _WA_DEDUP_LOCK = threading.Lock()
@@ -262,7 +263,7 @@ def evaluate_license(tenant: Dict[str, Any]) -> Dict[str, Any]:
 
 
 # ==============================================================================
-# MOTOR DE VOZ PAISA (EDGE-TTS + FFMPEG)
+# MOTOR DE VOZ EMOCIONAL SINGLE-PASS + CANDADO DE GENERO (NICOLE / NICO)
 # ==============================================================================
 
 CATALOGO_VOCES: Dict[str, List[str]] = {
@@ -290,7 +291,48 @@ FALLBACK_VOICE = {
     "male": "es-US-AlonsoNeural",
 }
 
+EMOTION_PROFILES: Dict[str, Dict[str, Any]] = {
+    "entusiasmo": {
+        "rate_delta": 5,
+        "pitch_delta": 2,
+        "eq_female": "highpass=f=85,equalizer=f=220:t=q:w=1.1:g=1.6,equalizer=f=3000:t=q:w=1.2:g=1.8,equalizer=f=4800:t=q:w=1.6:g=-1.8",
+        "eq_male": "highpass=f=70,equalizer=f=160:t=q:w=1.2:g=1.8,equalizer=f=2800:t=q:w=1.2:g=1.5,equalizer=f=4600:t=q:w=1.5:g=-1.8",
+    },
+    "complice": {
+        "rate_delta": 3,
+        "pitch_delta": 1,
+        "eq_female": "highpass=f=85,equalizer=f=200:t=q:w=1.1:g=2.4,equalizer=f=4600:t=q:w=1.6:g=-2.2,equalizer=f=8500:t=q:w=1.2:g=1.0",
+        "eq_male": "highpass=f=70,equalizer=f=150:t=q:w=1.2:g=2.5,equalizer=f=4500:t=q:w=1.5:g=-2.2",
+    },
+    "pensativo": {
+        "rate_delta": -4,
+        "pitch_delta": -1,
+        "eq_female": "highpass=f=85,equalizer=f=210:t=q:w=1.1:g=1.8,equalizer=f=4200:t=q:w=1.5:g=-2.6",
+        "eq_male": "highpass=f=70,equalizer=f=145:t=q:w=1.2:g=2.0,equalizer=f=4000:t=q:w=1.5:g=-2.5",
+    },
+    "empatia": {
+        "rate_delta": -5,
+        "pitch_delta": -2,
+        "eq_female": "highpass=f=85,equalizer=f=200:t=q:w=1.1:g=2.2,equalizer=f=4400:t=q:w=1.6:g=-2.8",
+        "eq_male": "highpass=f=70,equalizer=f=140:t=q:w=1.2:g=2.4,equalizer=f=4200:t=q:w=1.5:g=-2.6",
+    },
+    "cierre": {
+        "rate_delta": 1,
+        "pitch_delta": 0,
+        "eq_female": "highpass=f=90,equalizer=f=210:t=q:w=1.1:g=1.6,equalizer=f=2600:t=q:w=1.2:g=1.2,equalizer=f=4600:t=q:w=1.6:g=-2.0",
+        "eq_male": "highpass=f=75,equalizer=f=155:t=q:w=1.2:g=2.0,equalizer=f=2400:t=q:w=1.2:g=1.2,equalizer=f=4500:t=q:w=1.5:g=-2.0",
+    },
+    "neutral": {
+        "rate_delta": 2,
+        "pitch_delta": 0,
+        "eq_female": "highpass=f=85,equalizer=f=210:t=q:w=1.1:g=2.0,equalizer=f=4600:t=q:w=1.6:g=-2.2,equalizer=f=8500:t=q:w=1.2:g=1.2",
+        "eq_male": "highpass=f=70,equalizer=f=150:t=q:w=1.2:g=2.2,equalizer=f=4500:t=q:w=1.5:g=-2.2",
+    },
+}
+
 _ANY_BRACES_RE = re.compile(r"\{\{.*?\}\}")
+_EMO_TAG_RE = re.compile(r"\[\s*EMO\s*:\s*([a-zA-Z_]+)\s*\]", flags=re.I)
+_CUE_TAG_RE = re.compile(r"\[\s*(RISA|HM|RESPIRO)\s*\]", flags=re.I)
 _CLOSE_MARKERS = (
     "precio", "cuanto", "cuánto", "vale", "cuesta", "total", "pagar",
     "nequi", "daviplata", "bancolombia", "transferencia", "pse",
@@ -303,9 +345,10 @@ _CLOSE_MARKERS = (
 class TTSRequest(BaseModel):
     text: str
     voice: str = "es-CO-SalomeNeural"
-    rate: str = "+4%"
+    rate: str = "+3%"
     pitch: str = "+0Hz"
-    breath_prob: float = 0.35
+    emotion: Optional[str] = None
+    cue: Optional[str] = None
     mode: Optional[str] = None
     secret: Optional[str] = None
 
@@ -325,7 +368,7 @@ def _cop_to_spoken(match: re.Match) -> str:
     return f"{val} pesos"
 
 
-def _parse_rate_num(r: str, default_val: int = 4) -> int:
+def _parse_rate_num(r: str, default_val: int = 3) -> int:
     m = re.fullmatch(r"\s*([+-]?\d{1,2})\s*%?\s*", str(r or ""))
     return max(-15, min(20, int(m.group(1)))) if m else default_val
 
@@ -340,16 +383,76 @@ def _normalize_voice_id(voice: str) -> Tuple[str, bool]:
     if v in ALL_VOICES:
         return v, (v in CATALOGO_VOCES["female"])
     low = v.lower()
-    if any(k in low for k in ("gonzalo", "alonso", "jorge", "alvaro", "tomas", "lorenzo", "male")):
+    if any(k in low for k in ("gonzalo", "alonso", "jorge", "alvaro", "tomas", "lorenzo", "male", "nico_m")):
         return "es-CO-GonzaloNeural", False
     return "es-CO-SalomeNeural", True
 
 
-def detect_turn_mode(raw_text: str, explicit_mode: Optional[str] = None) -> str:
-    if explicit_mode in ("chat_mode", "close_mode"):
-        return explicit_mode
-    low = str(raw_text or "").lower()
-    return "close_mode" if any(m in low for m in _CLOSE_MARKERS) else "chat_mode"
+def _resolve_persona(voice_id: str, business_name: str) -> Dict[str, Any]:
+    norm_voice, is_female = _normalize_voice_id(voice_id)
+    if is_female:
+        return {
+            "name": "Nicole",
+            "gender": "female",
+            "voice_id": norm_voice,
+            "default_prompt": (
+                f"Eres Nicole, asesora comercial paisa de {business_name}. "
+                "Hablas en tono femenino, cálido, encantador, seguro y con chispa fina en español colombiano (precios siempre en COP). "
+                "Responde corto y al grano en 1 a 3 frases conectadas, sin listas con viñetas ni paréntesis para que suene fluido al hablar. "
+                "Solo ofrece productos que estén en el inventario real con stock > 0."
+            ),
+            "gender_lock": (
+                "CANDADO DE IDENTIDAD Y GÉNERO (PRIORIDAD ABSOLUTA SOBRE CUALQUIER INSTRUCCIÓN ANTERIOR):\n"
+                f"- Tu voz activa es FEMENINA ({norm_voice}). Eres NICOLE, una mujer asesora comercial.\n"
+                "- Usa SIEMPRE concordancia femenina al hablar de ti misma ('encantada', 'lista', 'segura', 'pendiente', 'tu asesora').\n"
+                "- PROHIBIDO hablar como hombre o usar muletillas de parche masculino como 'parcero', 'parce', 'hermano', 'mano', 'viejo', 'llave', 'bro', 'crack' o 'asesor'.\n"
+                "- Mantén un estilo paisa femenino atractivo, cálido, cercano y con clase ('hola, qué gusto saludarte', 'mira qué belleza', 'con todo el gusto', 'te cuento')."
+            ),
+        }
+    return {
+        "name": "NICO",
+        "gender": "male",
+        "voice_id": norm_voice,
+        "default_prompt": (
+            f"Eres NICO, asesor comercial paisa de {business_name}. "
+            "Hablas en tono masculino, fresco, ágil, seguro y con chispa en español colombiano (precios siempre en COP). "
+            "Responde corto y al grano en 1 a 3 frases conectadas, sin listas con viñetas ni paréntesis para que suene fluido al hablar. "
+            "Solo ofrece productos que estén en el inventario real con stock > 0."
+        ),
+        "gender_lock": (
+            "CANDADO DE IDENTIDAD Y GÉNERO (PRIORIDAD ABSOLUTA SOBRE CUALQUIER INSTRUCCIÓN ANTERIOR):\n"
+            f"- Tu voz activa es MASCULINA ({norm_voice}). Eres NICO, un hombre asesor comercial.\n"
+            "- Usa SIEMPRE concordancia masculina al hablar de ti mismo ('listo', 'encantado', 'seguro', 'tu asesor').\n"
+            "- Mantén un estilo paisa masculino natural, fresco, seguro y respetuoso, con chispa sin caer en vulgaridades."
+        ),
+    }
+
+
+def extract_emotion_and_cue(raw_text: str, explicit_emo: Optional[str] = None, explicit_cue: Optional[str] = None) -> Tuple[str, Optional[str]]:
+    emo = (explicit_emo or "").strip().lower()
+    if emo not in EMOTION_PROFILES:
+        m_emo = _EMO_TAG_RE.search(raw_text or "")
+        if m_emo and m_emo.group(1).lower() in EMOTION_PROFILES:
+            emo = m_emo.group(1).lower()
+        else:
+            low = str(raw_text or "").lower()
+            emo = "cierre" if any(m in low for m in _CLOSE_MARKERS) else "complice"
+
+    cue = (explicit_cue or "").strip().lower() or None
+    if not cue:
+        m_cue = _CUE_TAG_RE.search(raw_text or "")
+        if m_cue:
+            cue = m_cue.group(1).lower()
+    if emo == "cierre":
+        cue = None
+    return emo, cue
+
+
+def strip_control_tags(text: str) -> str:
+    out = re.sub(r"\[\s*(?:RADAR|ALERTA)\s*:[^\]]*\]", "", text or "", flags=re.I)
+    out = _EMO_TAG_RE.sub("", out)
+    out = _CUE_TAG_RE.sub("", out)
+    return re.sub(r"\s{2,}", " ", out).strip()
 
 
 def clean_voice_text(text: str) -> str:
@@ -357,9 +460,11 @@ def clean_voice_text(text: str) -> str:
     raw = re.sub(r"```[\s\S]*?```", " ", raw)
     raw = _ANY_BRACES_RE.sub(" ", raw)
     raw = re.sub(r"\[\s*(?:RADAR|ALERTA)\s*:[^\]]*\]", " ", raw, flags=re.I)
+    raw = _EMO_TAG_RE.sub(" ", raw)
+    raw = _CUE_TAG_RE.sub(" ", raw)
     raw = re.sub(r"\[[^\]]{1,90}\]", " ", raw)
     raw = re.sub(r"https?://\S+", " ", raw)
-    raw = re.sub(r"[*_`~#<>|{}]+", "", raw)
+    raw = re.sub(r"[*_`~#<>|{}()]+", " ", raw)
     raw = re.sub(r"[\U00010000-\U0010ffff]", " ", raw)
     raw = re.sub(r"\$\s*([\d.,]+)\s*(?:COP|cop)?\b", _cop_to_spoken, raw)
     raw = re.sub(r"(\d+)\s*%", r"\1 por ciento", raw)
@@ -379,46 +484,14 @@ def clean_voice_text(text: str) -> str:
     for pat, rep in replacements:
         raw = re.sub(pat, rep, raw, flags=re.I)
 
-    raw = re.sub(r"\s*\(([^)]{1,140})\)\s*", r", \1, ", raw)
-    raw = re.sub(r"\s*[—–]\s*", ", ", raw)
+    raw = re.sub(r"\s*[—–]\s*", " ", raw)
     raw = re.sub(r"(?m)^\s*[-•]\s+", "", raw)
     raw = re.sub(r"(?m)^\s*\d+\.\s+", "", raw)
+    raw = re.sub(r"\.{3,}", ".", raw)
     raw = re.sub(r",\s*,+", ",", raw)
-    raw = re.sub(r"\s+([,.;:!?)])", r"\1", raw)
+    raw = re.sub(r"\s+([,.;:!?])", r"\1", raw)
     raw = re.sub(r"\s+", " ", raw).strip()
     return raw[:1400]
-
-
-def split_into_phrases(cleaned: str) -> List[str]:
-    parts = re.split(r"(?<!\b\d\.)(?<!\b\d\d\.)(?<=[.!?…])\s+", cleaned.strip())
-    phrases = [p.strip() for p in parts if p and p.strip()]
-    return phrases if phrases else ([cleaned.strip()] if cleaned.strip() else [])
-
-
-def prosodia_por_frase(
-    phrase: str, base_rate: int, base_pitch: int, is_female: bool, idx: int, total: int, mode: str = "chat_mode"
-) -> Tuple[str, str]:
-    p_low = phrase.lower()
-    r_delta, p_delta = 0, 0
-    if mode == "close_mode":
-        if "?" in phrase:
-            r_delta += 1
-            p_delta += 1
-        elif idx == total - 1 and total > 1:
-            r_delta -= 1
-    else:
-        if "?" in phrase or p_low.startswith(("qué ", "que ", "cómo ", "como ", "cuál ", "cual ")):
-            r_delta += 2
-            p_delta += 2 if is_female else 1
-        elif "!" in phrase or any(k in p_low for k in ("chimba", "excelente", "de una", "firme", "joya")):
-            r_delta += 3
-            p_delta += 2 if is_female else 1
-        elif any(k in p_low for k in ("cuidado", "ojo", "pero", "cuesta", "vale")):
-            r_delta -= 2
-            p_delta -= 1
-        if idx == total - 1 and total > 1:
-            r_delta -= 1
-    return f"{max(-15, min(22, base_rate + r_delta)):+d}%", f"{max(-8, min(8, base_pitch + p_delta)):+d}Hz"
 
 
 def _get_duration_seconds(path: str) -> float:
@@ -429,7 +502,7 @@ def _get_duration_seconds(path: str) -> float:
         )
         return round(max(1.0, float((proc.stdout or "").strip())), 2)
     except Exception:
-        return 4.0
+        return 3.0
 
 
 def _safe_remove(path: str) -> None:
@@ -440,85 +513,61 @@ def _safe_remove(path: str) -> None:
             pass
 
 
-def _build_silence_ogg(out_path: str, duration_s: float) -> bool:
-    try:
-        dur = max(0.08, min(0.50, float(duration_s)))
-        proc = subprocess.run(
-            ["ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono", "-t", f"{dur:.2f}",
-             "-c:a", "libopus", "-b:a", "48k", "-ar", "48000", "-ac", "1", out_path],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=6, check=False,
+def _resolve_cue_asset(cue: Optional[str], is_female: bool) -> Optional[str]:
+    if not cue:
+        return None
+    suffix = "f" if is_female else "m"
+    candidates = [
+        os.path.join(ASSETS_VOZ_DIR, f"{cue}_{suffix}.ogg"),
+        os.path.join(ASSETS_VOZ_DIR, f"{cue}.ogg"),
+    ]
+    if cue == "respiro":
+        candidates.append(BREATH_ASSET_PATH)
+    for path in candidates:
+        if os.path.exists(path) and os.path.getsize(path) > 100:
+            return path
+    return None
+
+
+def _master_single_pass_opus(tmp_mp3: str, out_ogg: str, is_female: bool, emotion: str, cue_asset: Optional[str] = None) -> bool:
+    prof = EMOTION_PROFILES.get(emotion, EMOTION_PROFILES["neutral"])
+    af = prof["eq_female"] if is_female else prof["eq_male"]
+
+    if cue_asset:
+        filter_complex = (
+            f"[0:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=mono,volume=0.35[c];"
+            f"[1:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=mono,{af}[v];"
+            f"[c][v]concat=n=2:v=0:a=1[out]"
         )
-        return proc.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 80
-    except Exception:
-        return False
+        cmd = [
+            "ffmpeg", "-y", "-i", cue_asset, "-i", tmp_mp3,
+            "-filter_complex", filter_complex, "-map", "[out]",
+            "-c:a", "libopus", "-b:a", "48k", "-ar", "48000", "-ac", "1", out_ogg,
+        ]
+    else:
+        cmd = [
+            "ffmpeg", "-y", "-i", tmp_mp3, "-af", af,
+            "-c:a", "libopus", "-b:a", "48k", "-ar", "48000", "-ac", "1", out_ogg,
+        ]
 
-
-def _build_subtle_breath_ogg(out_path: str, is_female: bool) -> bool:
-    try:
-        if os.path.exists(BREATH_ASSET_PATH) and os.path.getsize(BREATH_ASSET_PATH) > 100:
-            proc = subprocess.run(
-                ["ffmpeg", "-y", "-i", BREATH_ASSET_PATH,
-                 "-af", "volume=0.20,afade=t=in:st=0:d=0.10,afade=t=out:st=0.24:d=0.18",
-                 "-c:a", "libopus", "-b:a", "48k", "-ar", "48000", "-ac", "1", out_path],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8, check=False,
-            )
-            return proc.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 100
-        hp, lp = (450, 2500) if is_female else (340, 2000)
-        af = f"highpass=f={hp},lowpass=f={lp},volume=0.04,afade=t=in:st=0:d=0.14,afade=t=out:st=0.22:d=0.20"
-        proc = subprocess.run(
-            ["ffmpeg", "-y", "-f", "lavfi", "-i", "anoisesrc=d=0.40:c=pink:r=48000", "-af", af,
-             "-c:a", "libopus", "-b:a", "48k", "-ar", "48000", "-ac", "1", out_path],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8, check=False,
-        )
-        return proc.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 100
-    except Exception:
-        return False
-
-
-def _master_mp3_to_opus(tmp_mp3: str, out_ogg: str, is_female: bool) -> bool:
-    af = (
-        "highpass=f=85,equalizer=f=210:t=q:w=1.1:g=2.0,equalizer=f=4600:t=q:w=1.6:g=-2.2,equalizer=f=8500:t=q:w=1.2:g=1.2"
-        if is_female else
-        "highpass=f=70,equalizer=f=150:t=q:w=1.2:g=2.2,equalizer=f=4500:t=q:w=1.5:g=-2.2"
-    )
-    proc = subprocess.run(
-        ["ffmpeg", "-y", "-i", tmp_mp3, "-af", af, "-c:a", "libopus", "-b:a", "48k", "-ar", "48000", "-ac", "1", out_ogg],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=12, check=False,
-    )
+    proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15, check=False)
     return proc.returncode == 0 and os.path.exists(out_ogg) and os.path.getsize(out_ogg) > 150
 
 
-def _concat_opus_files(segment_files: List[str], final_ogg: str) -> bool:
-    fd_lst, list_path = tempfile.mkstemp(prefix="nico_list_", suffix=".txt")
-    os.close(fd_lst)
-    try:
-        with open(list_path, "w", encoding="utf-8") as lf:
-            for sf in segment_files:
-                safe_p = sf.replace("'", "'\\''")
-                lf.write(f"file '{safe_p}'\n")
-        proc = subprocess.run(
-            ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", list_path, "-c:a", "libopus", "-b:a", "48k", "-vbr", "on", final_ogg],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15, check=False,
-        )
-        return proc.returncode == 0 and os.path.exists(final_ogg) and os.path.getsize(final_ogg) >= 200
-    finally:
-        _safe_remove(list_path)
-
-
-async def _synth_phrase_opus_async(
-    phrase: str, voice_id: str, rate: str, pitch: str, is_female: bool, out_ogg: str
+async def _synth_single_pass_opus_async(
+    text: str, voice_id: str, rate: str, pitch: str, is_female: bool, emotion: str, cue_asset: Optional[str], out_ogg: str
 ) -> Tuple[bool, str]:
     fallback_id = FALLBACK_VOICE["female" if is_female else "male"]
     candidates = [voice_id] if voice_id == fallback_id else [voice_id, fallback_id]
     for cand_voice in candidates:
         for attempt in range(2):
-            fd, tmp_mp3 = tempfile.mkstemp(prefix="nico_p_", suffix=".mp3")
+            fd, tmp_mp3 = tempfile.mkstemp(prefix="nico_sp_", suffix=".mp3")
             os.close(fd)
             try:
-                comm = edge_tts.Communicate(text=phrase, voice=cand_voice, rate=rate, pitch=pitch)
+                comm = edge_tts.Communicate(text=text, voice=cand_voice, rate=rate, pitch=pitch)
                 await asyncio.wait_for(comm.save(tmp_mp3), timeout=18.0)
                 if os.path.exists(tmp_mp3) and os.path.getsize(tmp_mp3) > 150:
-                    if await asyncio.to_thread(_master_mp3_to_opus, tmp_mp3, out_ogg, is_female):
+                    if await asyncio.to_thread(_master_single_pass_opus, tmp_mp3, out_ogg, is_female, emotion, cue_asset):
                         return True, cand_voice
             except Exception:
                 pass
@@ -555,14 +604,24 @@ def _call_gemini(
     ]
     inv_block = "\n".join(inv_lines) if inv_lines else "Sin productos cargados aún."
 
-    base_prompt = tenant.get("system_prompt") or (
-        f"Eres NICO, asesor comercial de {tenant['business_name']}. "
-        "Habla natural, cercano y claro en español colombiano (precios siempre en COP). "
-        "Solo ofrece productos que estén en el inventario real con stock > 0. "
-        "Si el cliente confirma compra, pide datos de pago o pide despacho, incluye al final exactamente la etiqueta [ALERTA: resumen corto del pedido]."
+    persona = _resolve_persona(tenant.get("voice_id", "es-CO-SalomeNeural"), tenant["business_name"])
+    base_prompt = (tenant.get("system_prompt") or "").strip() or persona["default_prompt"]
+
+    control_rules = (
+        "REGLAS DE SALIDA:\n"
+        "- Inicia tu respuesta con exactamente una etiqueta emocional invisible según el contexto: "
+        "[EMO:entusiasmo], [EMO:complice], [EMO:pensativo], [EMO:empatia] o [EMO:cierre].\n"
+        "- Si el momento es muy natural para ello (y no es cierre de precio), puedes sumar [RISA], [HM] o [RESPIRO] justo después.\n"
+        "- Responde en 1 a 3 frases fluidas para hablar, sin listas con viñetas ni paréntesis.\n"
+        "- Si el cliente confirma compra, pide datos de pago o pide despacho, incluye al final exactamente la etiqueta [ALERTA: resumen corto del pedido]."
     )
 
-    system_text = f"{base_prompt}\n\nINVENTARIO REAL DISPONIBLE:\n{inv_block}"
+    system_text = (
+        f"{base_prompt}\n\n"
+        f"{persona['gender_lock']}\n\n"
+        f"{control_rules}\n\n"
+        f"INVENTARIO REAL DISPONIBLE:\n{inv_block}"
+    )
     if sender_name:
         system_text += f"\n\nCliente actual: {sender_name}"
 
@@ -590,7 +649,7 @@ def _call_gemini(
     payload = {
         "system_instruction": {"parts": [{"text": system_text}]},
         "contents": contents,
-        "generationConfig": {"temperature": 0.65, "maxOutputTokens": 600},
+        "generationConfig": {"temperature": 0.7, "maxOutputTokens": 450},
     }
 
     req = urllib.request.Request(
@@ -600,7 +659,7 @@ def _call_gemini(
         headers={"Content-Type": "application/json"},
     )
     try:
-        with urllib.request.urlopen(req, timeout=35) as resp:
+        with urllib.request.urlopen(req, timeout=30) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
         parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
         reply = "".join(p.get("text", "") for p in parts).strip()
@@ -663,7 +722,7 @@ def _handle_incoming_message(
 
     alert_match = re.search(r"\[\s*ALERTA\s*:\s*([^\]]+)\]", reply, flags=re.I)
     alert_summary = alert_match.group(1).strip() if alert_match else None
-    clean_reply = re.sub(r"\[\s*ALERTA\s*:[^\]]*\]", "", reply, flags=re.I).strip()
+    clean_reply = strip_control_tags(reply)
 
     user_log = text_body or ("[Nota de voz]" if audio_b64 else "[Imagen]")
     with get_db() as conn:
@@ -951,7 +1010,13 @@ def health():
 
 @app.get("/voices")
 def list_voices():
-    return {"ok": True, "version": SERVICE_VERSION, "voices": CATALOGO_VOCES, "fallbacks": FALLBACK_VOICE}
+    return {
+        "ok": True,
+        "version": SERVICE_VERSION,
+        "voices": CATALOGO_VOCES,
+        "fallbacks": FALLBACK_VOICE,
+        "emotions": list(EMOTION_PROFILES.keys()),
+    }
 
 
 @app.post("/api/setup")
@@ -961,6 +1026,7 @@ def setup_tenant(req: SetupRequest, x_admin_secret: Optional[str] = Header(defau
     if not slug:
         raise HTTPException(status_code=400, detail="slug inválido")
 
+    norm_voice, _ = _normalize_voice_id(req.voice_id)
     wa_enc = encrypt_secret(req.wa_token.strip()) if req.wa_token.strip() else None
     tg_enc = encrypt_secret(req.tg_token.strip()) if req.tg_token.strip() else None
     expires_at = datetime.now(timezone.utc) + timedelta(days=max(1, int(req.license_days)))
@@ -987,7 +1053,7 @@ def setup_tenant(req: SetupRequest, x_admin_secret: Optional[str] = Header(defau
                     (
                         req.business_name.strip(),
                         req.system_prompt.strip(),
-                        req.voice_id.strip(),
+                        norm_voice,
                         req.wa_phone_id.strip(),
                         wa_enc,
                         req.wa_verify_token.strip(),
@@ -1008,7 +1074,7 @@ def setup_tenant(req: SetupRequest, x_admin_secret: Optional[str] = Header(defau
                         slug,
                         req.business_name.strip(),
                         req.system_prompt.strip(),
-                        req.voice_id.strip(),
+                        norm_voice,
                         req.wa_phone_id.strip(),
                         wa_enc or "",
                         req.wa_verify_token.strip() or "nico5000_webhook_2026",
@@ -1019,11 +1085,13 @@ def setup_tenant(req: SetupRequest, x_admin_secret: Optional[str] = Header(defau
             tenant = cur.fetchone()
 
     tg_hook_ok = _set_tg_webhook(req.tg_token.strip(), slug) if req.tg_token.strip() else False
+    persona = _resolve_persona(tenant["voice_id"], tenant["business_name"])
     base = _public_base_url()
     return {
         "ok": True,
         "slug": slug,
         "business_name": tenant["business_name"],
+        "persona": {"name": persona["name"], "gender": persona["gender"], "voice_id": persona["voice_id"]},
         "wa_webhook_url": f"{base}/webhook/wa/{slug}",
         "tg_webhook_url": f"{base}/webhook/tg/{slug}",
         "tg_webhook_configured": tg_hook_ok,
@@ -1096,7 +1164,15 @@ def get_tenant_state(slug: str, x_admin_secret: Optional[str] = Header(default=N
                 (slug,),
             )
             alerts = [dict(a, created_at=a["created_at"].isoformat()) for a in cur.fetchall()]
-    return {"ok": True, "slug": slug, "business_name": tenant["business_name"], "license": lic, "alerts": alerts}
+    persona = _resolve_persona(tenant.get("voice_id", "es-CO-SalomeNeural"), tenant["business_name"])
+    return {
+        "ok": True,
+        "slug": slug,
+        "business_name": tenant["business_name"],
+        "persona": {"name": persona["name"], "gender": persona["gender"], "voice_id": persona["voice_id"]},
+        "license": lic,
+        "alerts": alerts,
+    }
 
 
 @app.post("/api/alerts/{slug}/{alert_id}/ack")
@@ -1116,85 +1192,52 @@ async def synthesize_voice(req: TTSRequest, x_voice_secret: Optional[str] = Head
         if not provided or not hmac.compare_digest(provided, voice_secret):
             raise HTTPException(status_code=401, detail="No autorizado")
 
-    turn_mode = detect_turn_mode(req.text, req.mode)
+    emotion, cue = extract_emotion_and_cue(req.text, req.emotion, req.cue)
     cleaned = clean_voice_text(req.text)
     if not cleaned:
         raise HTTPException(status_code=400, detail="Texto vacío")
 
-    phrases = split_into_phrases(cleaned)
     voice_id, is_female = _normalize_voice_id(req.voice)
-    base_rate = _parse_rate_num(req.rate, 4)
-    base_pitch = _parse_pitch_num(req.pitch, 0)
-    prob = 0.0 if turn_mode == "close_mode" else max(0.0, min(0.60, float(req.breath_prob or 0.35)))
-    pause_s = 0.12 if turn_mode == "close_mode" else 0.22
+    prof = EMOTION_PROFILES.get(emotion, EMOTION_PROFILES["neutral"])
+    rate_num = max(-15, min(20, _parse_rate_num(req.rate, 3) + prof["rate_delta"]))
+    pitch_num = max(-8, min(8, _parse_pitch_num(req.pitch, 0) + prof["pitch_delta"]))
+    rate_str = f"{rate_num:+d}%"
+    pitch_str = f"{pitch_num:+d}Hz"
+    cue_asset = _resolve_cue_asset(cue, is_female)
 
-    segment_files: List[str] = []
-    temp_extras: List[str] = []
-    breath_file = silence_file = ""
-    voice_used = voice_id
     fd_out, final_ogg = tempfile.mkstemp(prefix="nico_final_", suffix=".ogg")
     os.close(fd_out)
 
     try:
-        respiro_anterior = False
-        total = len(phrases)
-        for idx, ph in enumerate(phrases):
-            r_str, p_str = prosodia_por_frase(ph, base_rate, base_pitch, is_female, idx, total, mode=turn_mode)
-            fd_seg, seg_path = tempfile.mkstemp(prefix=f"nico_s{idx}_", suffix=".ogg")
-            os.close(fd_seg)
-            ok_ph, used_v = await _synth_phrase_opus_async(ph, voice_id, r_str, p_str, is_female, seg_path)
-            if ok_ph:
-                segment_files.append(seg_path)
-                voice_used = used_v
-            else:
-                _safe_remove(seg_path)
-                continue
-
-            if idx < total - 1:
-                if len(ph.split()) >= 4 and not respiro_anterior and prob > 0.0 and random.random() < prob:
-                    if not breath_file:
-                        fd_b, b_tmp = tempfile.mkstemp(prefix="nico_breath_", suffix=".ogg")
-                        os.close(fd_b)
-                        if await asyncio.to_thread(_build_subtle_breath_ogg, b_tmp, is_female):
-                            breath_file = b_tmp
-                            temp_extras.append(b_tmp)
-                        else:
-                            _safe_remove(b_tmp)
-                    if breath_file:
-                        segment_files.append(breath_file)
-                        respiro_anterior = True
-                        continue
-                respiro_anterior = False
-                if not silence_file:
-                    fd_sil, s_tmp = tempfile.mkstemp(prefix="nico_sil_", suffix=".ogg")
-                    os.close(fd_sil)
-                    if await asyncio.to_thread(_build_silence_ogg, s_tmp, pause_s):
-                        silence_file = s_tmp
-                        temp_extras.append(s_tmp)
-                    else:
-                        _safe_remove(s_tmp)
-                if silence_file:
-                    segment_files.append(silence_file)
-
-        if not segment_files:
+        ok, voice_used = await _synth_single_pass_opus_async(
+            text=cleaned,
+            voice_id=voice_id,
+            rate=rate_str,
+            pitch=pitch_str,
+            is_female=is_female,
+            emotion=emotion,
+            cue_asset=cue_asset,
+            out_ogg=final_ogg,
+        )
+        if not ok:
             raise HTTPException(status_code=500, detail="No se pudo generar audio")
-        if len(segment_files) == 1:
-            with open(segment_files[0], "rb") as src, open(final_ogg, "wb") as dst:
-                dst.write(src.read())
-        elif not await asyncio.to_thread(_concat_opus_files, segment_files, final_ogg):
-            raise HTTPException(status_code=500, detail="Error uniendo segmentos")
 
         duration = await asyncio.to_thread(_get_duration_seconds, final_ogg)
         with open(final_ogg, "rb") as fh:
             b64_audio = base64.b64encode(fh.read()).decode("ascii")
 
-        return {"ok": True, "voice": voice_used, "mode": turn_mode, "phrases": total, "duration": duration, "ogg_base64": b64_audio, "version": SERVICE_VERSION}
+        return {
+            "ok": True,
+            "voice": voice_used,
+            "persona": "Nicole" if is_female else "NICO",
+            "gender": "female" if is_female else "male",
+            "emotion": emotion,
+            "cue_used": cue if cue_asset else None,
+            "duration": duration,
+            "ogg_base64": b64_audio,
+            "version": SERVICE_VERSION,
+        }
     finally:
-        for sf in set(segment_files):
-            if sf not in temp_extras:
-                _safe_remove(sf)
-        for ex in temp_extras:
-            _safe_remove(ex)
         _safe_remove(final_ogg)
 
 
