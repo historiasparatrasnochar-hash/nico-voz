@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-NICO-CORE v2.4.0 // Motor Multi-Cliente 24/7 con Voz Real, Tiempos Humanos y Prosodia Persistente
+NICO-CORE v2.3.0 // Motor Multi-Cliente 24/7 con Prosodia Emocional Persistente
 (Supabase PostgreSQL + WhatsApp + Telegram + Voz Emocional Single-Pass + Candado de Género Nicole/NICO + Licencias)
 Render + Docker + FastAPI + Edge-TTS + FFmpeg + Psycopg3 + AES-256-GCM
 """
@@ -22,6 +22,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -33,9 +34,9 @@ import psycopg
 from psycopg.rows import dict_row
 from pydantic import BaseModel
 
-SERVICE_VERSION = "2.4.0"
+SERVICE_VERSION = "2.3.0"
 SERVICE_NAME = "nico-core"
-app = FastAPI(title="NICO-CORE v2.4.0", version=SERVICE_VERSION)
+app = FastAPI(title="NICO-CORE v2.3.0", version=SERVICE_VERSION)
 
 logger = logging.getLogger("nico_core")
 if not logger.handlers:
@@ -665,60 +666,58 @@ async def _synth_single_pass_opus_async(
     return False, voice_id
 
 
-def _synthesize_reply_ogg_bytes(
-    text: str,
-    voice_id: str,
-    tenant_slug: str = "",
-    explicit_emotion: Optional[str] = None,
-) -> Tuple[Optional[bytes], float]:
+def _synthesize_reply_ogg_bytes(raw_reply: str, voice_id: str, tenant_slug: str) -> Tuple[Optional[bytes], float]:
     saved_prof = _get_prosody_profile(tenant_slug or _env("DEFAULT_TENANT_SLUG", "plaxebo39"))
     emotion, cue = extract_emotion_and_cue(
-        text,
-        explicit_emo=explicit_emotion,
-        explicit_cue=None,
+        raw_reply,
+        None,
+        None,
         default_emotion=saved_prof.get("base_emotion", "complice"),
     )
-    cleaned = clean_voice_text(text)
+    cleaned = clean_voice_text(raw_reply)
     if not cleaned:
         return None, 0.0
 
     norm_voice, is_female = _normalize_voice_id(voice_id)
     prof = EMOTION_PROFILES.get(emotion, EMOTION_PROFILES["neutral"])
-    rate_num = max(-15, min(20, 3 + prof["rate_delta"] + int(saved_prof.get("rate_offset", 0))))
-    pitch_num = max(-8, min(8, 0 + prof["pitch_delta"] + int(saved_prof.get("pitch_offset", 0))))
+    rate_num = max(
+        -15,
+        min(20, 3 + prof["rate_delta"] + int(saved_prof.get("rate_offset", 0))),
+    )
+    pitch_num = max(
+        -8,
+        min(8, 0 + prof["pitch_delta"] + int(saved_prof.get("pitch_offset", 0))),
+    )
     rate_str = f"{rate_num:+d}%"
     pitch_str = f"{pitch_num:+d}Hz"
     cue_asset = _resolve_cue_asset(cue, is_female)
 
-    fd_out, final_ogg = tempfile.mkstemp(prefix="nico_reply_", suffix=".ogg")
+    fd_out, final_ogg = tempfile.mkstemp(prefix="nico_voice_", suffix=".ogg")
     os.close(fd_out)
 
-    def _runner() -> Tuple[Optional[bytes], float]:
-        try:
-            ok, _ = asyncio.run(
-                _synth_single_pass_opus_async(
-                    text=cleaned,
-                    voice_id=norm_voice,
-                    rate=rate_str,
-                    pitch=pitch_str,
-                    is_female=is_female,
-                    emotion=emotion,
-                    cue_asset=cue_asset,
-                    out_ogg=final_ogg,
-                )
+    try:
+        ok, _ = asyncio.run(
+            _synth_single_pass_opus_async(
+                text=cleaned,
+                voice_id=norm_voice,
+                rate=rate_str,
+                pitch=pitch_str,
+                is_female=is_female,
+                emotion=emotion,
+                cue_asset=cue_asset,
+                out_ogg=final_ogg,
             )
-            if not ok:
-                return None, 0.0
-            dur = _get_duration_seconds(final_ogg)
-            with open(final_ogg, "rb") as fh:
-                return fh.read(), dur
-        except Exception as exc:
-            logger.warning("[VOICE-GEN] Error sintetizando audio: %s", exc)
+        )
+        if not ok:
             return None, 0.0
-        finally:
-            _safe_remove(final_ogg)
-
-    return _runner()
+        dur = _get_duration_seconds(final_ogg)
+        with open(final_ogg, "rb") as fh:
+            return fh.read(), dur
+    except Exception as exc:
+        logger.warning("[VOICE-NOTE] Error sintetizando audio: %s", exc)
+        return None, 0.0
+    finally:
+        _safe_remove(final_ogg)
 
 
 # ==============================================================================
@@ -825,7 +824,7 @@ def _call_gemini(
         return "Dame un segundito que me entró un pico de señal. Repíteme qué producto estás buscando y te ayudo ya mismo."
 
 
-def _handle_incoming_message(
+def _handle_incoming_message_with_meta(
     tenant_slug: str,
     channel: str,
     sender_id: str,
@@ -835,7 +834,7 @@ def _handle_incoming_message(
     audio_mime: Optional[str] = None,
     image_b64: Optional[str] = None,
     image_mime: Optional[str] = None,
-) -> Optional[Tuple[str, str]]:
+) -> Optional[Tuple[str, str, str]]:
     prosody_prof = _get_prosody_profile(tenant_slug)
     with get_db() as conn:
         with conn.cursor() as cur:
@@ -900,26 +899,234 @@ def _handle_incoming_message(
                     (tenant_slug, channel, sender_id, sender_name, alert_summary),
                 )
 
-    return clean_reply, voice_id
+    return clean_reply, reply, voice_id
+
+
+def _handle_incoming_message(
+    tenant_slug: str,
+    channel: str,
+    sender_id: str,
+    sender_name: str,
+    text_body: str,
+    audio_b64: Optional[str] = None,
+    audio_mime: Optional[str] = None,
+    image_b64: Optional[str] = None,
+    image_mime: Optional[str] = None,
+) -> Optional[str]:
+    res = _handle_incoming_message_with_meta(
+        tenant_slug=tenant_slug,
+        channel=channel,
+        sender_id=sender_id,
+        sender_name=sender_name,
+        text_body=text_body,
+        audio_b64=audio_b64,
+        audio_mime=audio_mime,
+        image_b64=image_b64,
+        image_mime=image_mime,
+    )
+    return res[0] if res else None
 
 
 # ==============================================================================
-# CADENCIA HUMANA DE TIEMPOS + ENVÍO DE VOZ (WHATSAPP Y TELEGRAM)
+# UTILIDADES WHATSAPP Y TELEGRAM + TIEMPOS HUMANOS Y NOTAS DE VOZ
 # ==============================================================================
 
 def _apply_inbound_listening_pace(inbound_duration_s: float) -> None:
     """
-    1. Espera 1s antes de empezar a escuchar el audio entrante.
-    2. Espera la duración real del audio entrante.
-    3. Espera entre 1.0s y 3.0s pensando qué responder antes de iniciar grabación.
+    Cadencia humana antes de responder:
+    - Si llegó nota de voz: espera 1s + duración del audio recibido.
+    - Pausa variable entre 1.0 y 3.0 segundos pensando qué responder antes de grabar.
     """
-    if inbound_duration_s <= 0:
-        return
-    time.sleep(1.0)
-    time.sleep(min(inbound_duration_s, 30.0))
-    think_pause = random.uniform(1.0, 3.0)
-    logger.info("[PACE] Escuchado %.2fs + pausa para pensar %.2fs antes de grabar.", inbound_duration_s, think_pause)
+    if inbound_duration_s > 0:
+        time.sleep(1.0)
+        time.sleep(min(float(inbound_duration_s), 45.0))
+    think_pause = round(random.uniform(1.0, 3.0), 2)
+    logger.info("[PACE] Audio entrante=%.2fs | Pausa pensando=%.2fs", inbound_duration_s, think_pause)
     time.sleep(think_pause)
+
+
+def _is_wa_duplicate(msg_id: str) -> bool:
+    if not msg_id:
+        return False
+    with _WA_DEDUP_LOCK:
+        if msg_id in _WA_SEEN_IDS:
+            return True
+        _WA_SEEN_IDS[msg_id] = time.time()
+        while len(_WA_SEEN_IDS) > 500:
+            _WA_SEEN_IDS.popitem(last=False)
+        return False
+
+
+def _download_wa_media(media_id: str, wa_token: str) -> Tuple[Optional[str], Optional[str]]:
+    if not wa_token or not media_id:
+        return None, None
+    api_version = _env("WHATSAPP_API_VERSION", "v21.0")
+    try:
+        req_meta = urllib.request.Request(
+            url=f"https://graph.facebook.com/{api_version}/{media_id}",
+            method="GET",
+            headers={"Authorization": f"Bearer {wa_token}"},
+        )
+        with urllib.request.urlopen(req_meta, timeout=15) as resp:
+            meta = json.loads(resp.read().decode("utf-8", errors="replace"))
+        download_url = meta.get("url")
+        mime_type = str(meta.get("mime_type") or "").split(";")[0].strip() or None
+        if not download_url:
+            return None, None
+        req_bin = urllib.request.Request(
+            url=download_url, method="GET", headers={"Authorization": f"Bearer {wa_token}"}
+        )
+        with urllib.request.urlopen(req_bin, timeout=25) as bin_resp:
+            raw_bytes = bin_resp.read()
+        if not raw_bytes or len(raw_bytes) > 6 * 1024 * 1024:
+            return None, None
+        return base64.b64encode(raw_bytes).decode("ascii"), mime_type
+    except Exception as exc:
+        logger.warning("[WA-MEDIA] Error descargando %s: %s", media_id, exc)
+        return None, None
+
+
+def _upload_wa_audio_media(phone_number_id: str, wa_token: str, ogg_bytes: bytes) -> Optional[str]:
+    if not phone_number_id or not wa_token or not ogg_bytes:
+        return None
+    api_version = _env("WHATSAPP_API_VERSION", "v21.0")
+    boundary = f"----NicoWaVoice{int(time.time() * 1000)}"
+    crlf = "\r\n"
+    body = (
+        (
+            f"--{boundary}{crlf}"
+            f'Content-Disposition: form-data; name="messaging_product"{crlf}{crlf}'
+            f"whatsapp{crlf}"
+            f"--{boundary}{crlf}"
+            f'Content-Disposition: form-data; name="type"{crlf}{crlf}'
+            f"audio/ogg{crlf}"
+            f"--{boundary}{crlf}"
+            f'Content-Disposition: form-data; name="file"; filename="respuesta.ogg"{crlf}'
+            f"Content-Type: audio/ogg{crlf}{crlf}"
+        ).encode("utf-8")
+        + ogg_bytes
+        + f"{crlf}--{boundary}--{crlf}".encode("utf-8")
+    )
+    url = f"https://graph.facebook.com/{api_version}/{phone_number_id}/media"
+    req = urllib.request.Request(
+        url=url,
+        data=body,
+        method="POST",
+        headers={"Authorization": f"Bearer {wa_token}", "Content-Type": f"multipart/form-data; boundary={boundary}"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            return str(data.get("id") or "").strip() or None
+    except Exception as exc:
+        logger.warning("[WA-VOICE] Error subiendo media: %s", exc)
+        return None
+
+
+def _hold_wa_recording_pace(phone_number_id: str, wa_token: str, to_number: str, msg_id: str, audio_duration_s: float) -> None:
+    target = max(1.0, min(float(audio_duration_s or 2.0), 45.0))
+    if msg_id:
+        api_version = _env("WHATSAPP_API_VERSION", "v21.0")
+        url = f"https://graph.facebook.com/{api_version}/{phone_number_id}/messages"
+        payload = {
+            "messaging_product": "whatsapp",
+            "status": "read",
+            "message_id": msg_id,
+        }
+        try:
+            req = urllib.request.Request(
+                url=url,
+                data=json.dumps(payload).encode("utf-8"),
+                method="POST",
+                headers={"Authorization": f"Bearer {wa_token}", "Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=8):
+                pass
+        except Exception:
+            pass
+    time.sleep(target)
+
+
+def _send_wa_voice(phone_number_id: str, wa_token: str, to_number: str, ogg_bytes: bytes) -> bool:
+    media_id = _upload_wa_audio_media(phone_number_id, wa_token, ogg_bytes)
+    if not media_id:
+        return False
+    api_version = _env("WHATSAPP_API_VERSION", "v21.0")
+    url = f"https://graph.facebook.com/{api_version}/{phone_number_id}/messages"
+    body = {
+        "messaging_product": "whatsapp",
+        "recipient_type": "individual",
+        "to": to_number,
+        "type": "audio",
+        "audio": {"id": media_id},
+    }
+    req = urllib.request.Request(
+        url=url,
+        data=json.dumps(body).encode("utf-8"),
+        method="POST",
+        headers={"Authorization": f"Bearer {wa_token}", "Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            logger.info("[WA-VOICE] OK (%s) -> %s", resp.status, to_number)
+            return True
+    except Exception as exc:
+        logger.warning("[WA-VOICE] Error enviando audio a %s: %s", to_number, exc)
+        return False
+
+
+def _send_wa_text(phone_number_id: str, wa_token: str, to_number: str, text: str) -> bool:
+    if not phone_number_id or not wa_token or not to_number or not text:
+        logger.warning("[WA-SEND] Faltan datos para enviar: phone_id=%s token_ok=%s to=%s text_ok=%s", bool(phone_number_id), bool(wa_token), bool(to_number), bool(text))
+        return False
+    api_version = _env("WHATSAPP_API_VERSION", "v21.0")
+    url = f"https://graph.facebook.com/{api_version}/{phone_number_id}/messages"
+    body = {
+        "messaging_product": "whatsapp",
+        "recipient_type": "individual",
+        "to": to_number,
+        "type": "text",
+        "text": {"preview_url": False, "body": text[:3900]},
+    }
+    req = urllib.request.Request(
+        url=url,
+        data=json.dumps(body).encode("utf-8"),
+        method="POST",
+        headers={"Authorization": f"Bearer {wa_token}", "Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            logger.info("[WA-SEND] OK (%s) -> %s", resp.status, to_number)
+            return True
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")
+        logger.error("[WA-SEND] HTTP %s enviando a %s: %s", exc.code, to_number, err_body)
+        return False
+    except Exception as exc:
+        logger.error("[WA-SEND] Error enviando a %s: %s", to_number, exc)
+        return False
+
+
+def _download_tg_media(tg_token: str, file_id: str, default_mime: str = "audio/ogg", suffix: str = ".ogg") -> Tuple[Optional[str], Optional[str], float]:
+    if not tg_token or not file_id:
+        return None, None, 0.0
+    try:
+        info_url = f"https://api.telegram.org/bot{tg_token}/getFile?file_id={urllib.parse.quote(file_id)}"
+        with urllib.request.urlopen(info_url, timeout=15) as resp:
+            info = json.loads(resp.read().decode("utf-8", errors="replace"))
+        file_path = ((info.get("result") or {}).get("file_path") or "").strip()
+        if not file_path:
+            return None, None, 0.0
+        dl_url = f"https://api.telegram.org/file/bot{tg_token}/{file_path}"
+        with urllib.request.urlopen(dl_url, timeout=25) as bin_resp:
+            raw_bytes = bin_resp.read()
+        if not raw_bytes or len(raw_bytes) > 6 * 1024 * 1024:
+            return None, None, 0.0
+        dur = _get_bytes_duration_seconds(raw_bytes, suffix=suffix) if default_mime.startswith("audio/") else 0.0
+        return base64.b64encode(raw_bytes).decode("ascii"), default_mime, dur
+    except Exception as exc:
+        logger.warning("[TG-MEDIA] Error descargando archivo %s: %s", file_id, exc)
+        return None, None, 0.0
 
 
 def _send_tg_chat_action(tg_token: str, chat_id: str, action: str = "record_voice") -> None:
@@ -940,8 +1147,8 @@ def _send_tg_chat_action(tg_token: str, chat_id: str, action: str = "record_voic
 
 
 def _hold_tg_recording_pace(tg_token: str, chat_id: str, audio_duration_s: float) -> None:
-    """Mantiene el indicador 'grabando audio' en Telegram durante la duración del audio de salida."""
-    target = max(1.0, min(float(audio_duration_s or 2.0), 30.0))
+    """Mantiene 'grabando audio' en Telegram durante toda la duración del audio de salida."""
+    target = max(1.0, min(float(audio_duration_s or 2.0), 45.0))
     elapsed = 0.0
     step = 4.0
     while elapsed < target:
@@ -954,28 +1161,29 @@ def _hold_tg_recording_pace(tg_token: str, chat_id: str, audio_duration_s: float
 def _send_tg_voice(tg_token: str, chat_id: str, ogg_bytes: bytes, duration_s: float) -> bool:
     if not tg_token or not chat_id or not ogg_bytes:
         return False
-    boundary = f"----NicoVoiceBoundary{int(time.time() * 1000)}"
+    boundary = f"----NicoTgVoice{int(time.time() * 1000)}"
     crlf = "\r\n"
-    parts: List[bytes] = []
-
-    def _field(name: str, val: str) -> bytes:
-        return (
+    parts: List[bytes] = [
+        (
             f"--{boundary}{crlf}"
-            f'Content-Disposition: form-data; name="{name}"{crlf}{crlf}'
-            f"{val}{crlf}"
+            f'Content-Disposition: form-data; name="chat_id"{crlf}{crlf}'
+            f"{chat_id}{crlf}"
+        ).encode("utf-8"),
+        (
+            f"--{boundary}{crlf}"
+            f'Content-Disposition: form-data; name="duration"{crlf}{crlf}'
+            f"{max(1, int(round(duration_s or 1.0)))}{crlf}"
+        ).encode("utf-8"),
+        (
+            f"--{boundary}{crlf}"
+            f'Content-Disposition: form-data; name="voice"; filename="respuesta.ogg"{crlf}'
+            f"Content-Type: audio/ogg{crlf}{crlf}"
         ).encode("utf-8")
-
-    parts.append(_field("chat_id", str(chat_id)))
-    parts.append(_field("duration", str(max(1, int(round(duration_s or 1.0))))))
-    file_hdr = (
-        f"--{boundary}{crlf}"
-        f'Content-Disposition: form-data; name="voice"; filename="respuesta.ogg"{crlf}'
-        f"Content-Type: audio/ogg{crlf}{crlf}"
-    ).encode("utf-8")
-    parts.append(file_hdr + ogg_bytes + crlf.encode("utf-8"))
-    parts.append(f"--{boundary}--{crlf}".encode("utf-8"))
+        + ogg_bytes
+        + crlf.encode("utf-8"),
+        f"--{boundary}--{crlf}".encode("utf-8"),
+    ]
     body = b"".join(parts)
-
     url = f"https://api.telegram.org/bot{tg_token}/sendVoice"
     req = urllib.request.Request(
         url=url,
@@ -986,7 +1194,7 @@ def _send_tg_voice(tg_token: str, chat_id: str, ogg_bytes: bytes, duration_s: fl
     try:
         with urllib.request.urlopen(req, timeout=25) as resp:
             ok = resp.status == 200
-            logger.info("[TG-VOICE] Enviado (%s) -> %s (%.1fs)", resp.status, chat_id, duration_s)
+            logger.info("[TG-VOICE] OK (%s) -> %s (%.1fs)", resp.status, chat_id, duration_s)
             return ok
     except Exception as exc:
         logger.warning("[TG-VOICE] Error enviando nota de voz a %s: %s", chat_id, exc)
@@ -1030,204 +1238,17 @@ def _set_tg_webhook(tg_token: str, slug: str) -> bool:
         return False
 
 
-def _upload_wa_audio_media(phone_number_id: str, wa_token: str, ogg_bytes: bytes) -> Optional[str]:
-    if not phone_number_id or not wa_token or not ogg_bytes:
-        return None
-    api_version = _env("WHATSAPP_API_VERSION", "v21.0")
-    boundary = f"----NicoWaMedia{int(time.time() * 1000)}"
-    crlf = "\r\n"
-    body = (
-        (
-            f"--{boundary}{crlf}"
-            f'Content-Disposition: form-data; name="messaging_product"{crlf}{crlf}'
-            f"whatsapp{crlf}"
-            f"--{boundary}{crlf}"
-            f'Content-Disposition: form-data; name="type"{crlf}{crlf}'
-            f"audio/ogg{crlf}"
-            f"--{boundary}{crlf}"
-            f'Content-Disposition: form-data; name="file"; filename="respuesta.ogg"{crlf}'
-            f"Content-Type: audio/ogg{crlf}{crlf}"
-        ).encode("utf-8")
-        + ogg_bytes
-        + f"{crlf}--{boundary}--{crlf}".encode("utf-8")
-    )
-    url = f"https://graph.facebook.com/{api_version}/{phone_number_id}/media"
-    req = urllib.request.Request(
-        url=url,
-        data=body,
-        method="POST",
-        headers={"Authorization": f"Bearer {wa_token}", "Content-Type": f"multipart/form-data; boundary={boundary}"},
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=25) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
-            return str(data.get("id") or "").strip() or None
-    except Exception as exc:
-        logger.warning("[WA-VOICE] Error subiendo media a WhatsApp: %s", exc)
-        return None
-
-
-def _hold_wa_recording_pace(phone_number_id: str, wa_token: str, to_number: str, audio_duration_s: float) -> None:
-    """En WhatsApp Cloud API envía indicador de presencia si está soportado y espera la duración del audio."""
-    target = max(1.0, min(float(audio_duration_s or 2.0), 30.0))
-    api_version = _env("WHATSAPP_API_VERSION", "v21.0")
-    url = f"https://graph.facebook.com/{api_version}/{phone_number_id}/messages"
-    payload = {
-        "messaging_product": "whatsapp",
-        "recipient_type": "individual",
-        "to": to_number,
-        "status": "read",
-    }
-    try:
-        req = urllib.request.Request(
-            url=url,
-            data=json.dumps(payload).encode("utf-8"),
-            method="POST",
-            headers={"Authorization": f"Bearer {wa_token}", "Content-Type": "application/json"},
-        )
-        with urllib.request.urlopen(req, timeout=8):
-            pass
-    except Exception:
-        pass
-    time.sleep(target)
-
-
-def _send_wa_voice(phone_number_id: str, wa_token: str, to_number: str, ogg_bytes: bytes) -> bool:
-    media_id = _upload_wa_audio_media(phone_number_id, wa_token, ogg_bytes)
-    if not media_id:
-        return False
-    api_version = _env("WHATSAPP_API_VERSION", "v21.0")
-    url = f"https://graph.facebook.com/{api_version}/{phone_number_id}/messages"
-    body = {
-        "messaging_product": "whatsapp",
-        "recipient_type": "individual",
-        "to": to_number,
-        "type": "audio",
-        "audio": {"id": media_id},
-    }
-    req = urllib.request.Request(
-        url=url,
-        data=json.dumps(body).encode("utf-8"),
-        method="POST",
-        headers={"Authorization": f"Bearer {wa_token}", "Content-Type": "application/json"},
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            logger.info("[WA-VOICE] Enviado (%s) -> %s", resp.status, to_number)
-            return True
-    except Exception as exc:
-        logger.warning("[WA-VOICE] Error enviando audio a %s: %s", to_number, exc)
-        return False
-
-
-def _send_wa_text(phone_number_id: str, wa_token: str, to_number: str, text: str) -> bool:
-    if not phone_number_id or not wa_token or not to_number or not text:
-        logger.warning("[WA-SEND] Faltan datos para enviar: phone_id=%s token_ok=%s to=%s text_ok=%s", bool(phone_number_id), bool(wa_token), bool(to_number), bool(text))
-        return False
-    api_version = _env("WHATSAPP_API_VERSION", "v21.0")
-    url = f"https://graph.facebook.com/{api_version}/{phone_number_id}/messages"
-    body = {
-        "messaging_product": "whatsapp",
-        "recipient_type": "individual",
-        "to": to_number,
-        "type": "text",
-        "text": {"preview_url": False, "body": text[:3900]},
-    }
-    req = urllib.request.Request(
-        url=url,
-        data=json.dumps(body).encode("utf-8"),
-        method="POST",
-        headers={"Authorization": f"Bearer {wa_token}", "Content-Type": "application/json"},
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            logger.info("[WA-SEND] OK (%s) -> %s", resp.status, to_number)
-            return True
-    except urllib.error.HTTPError as exc:
-        err_body = exc.read().decode("utf-8", errors="replace")
-        logger.error("[WA-SEND] HTTP %s enviando a %s: %s", exc.code, to_number, err_body)
-        return False
-    except Exception as exc:
-        logger.error("[WA-SEND] Error enviando a %s: %s", to_number, exc)
-        return False
-
-
-def _is_wa_duplicate(msg_id: str) -> bool:
-    if not msg_id:
-        return False
-    with _WA_DEDUP_LOCK:
-        if msg_id in _WA_SEEN_IDS:
-            return True
-        _WA_SEEN_IDS[msg_id] = time.time()
-        while len(_WA_SEEN_IDS) > 500:
-            _WA_SEEN_IDS.popitem(last=False)
-        return False
-
-
-def _download_wa_media(media_id: str, wa_token: str) -> Tuple[Optional[str], Optional[str], float]:
-    if not wa_token or not media_id:
-        return None, None, 0.0
-    api_version = _env("WHATSAPP_API_VERSION", "v21.0")
-    try:
-        req_meta = urllib.request.Request(
-            url=f"https://graph.facebook.com/{api_version}/{media_id}",
-            method="GET",
-            headers={"Authorization": f"Bearer {wa_token}"},
-        )
-        with urllib.request.urlopen(req_meta, timeout=15) as resp:
-            meta = json.loads(resp.read().decode("utf-8", errors="replace"))
-        download_url = meta.get("url")
-        mime_type = str(meta.get("mime_type") or "").split(";")[0].strip() or None
-        if not download_url:
-            return None, None, 0.0
-        req_bin = urllib.request.Request(
-            url=download_url, method="GET", headers={"Authorization": f"Bearer {wa_token}"}
-        )
-        with urllib.request.urlopen(req_bin, timeout=25) as bin_resp:
-            raw_bytes = bin_resp.read()
-        if not raw_bytes or len(raw_bytes) > 6 * 1024 * 1024:
-            return None, None, 0.0
-        dur = _get_bytes_duration_seconds(raw_bytes, suffix=".ogg") if (mime_type or "").startswith("audio/") else 0.0
-        return base64.b64encode(raw_bytes).decode("ascii"), mime_type, dur
-    except Exception as exc:
-        logger.warning("[WA-MEDIA] Error descargando %s: %s", media_id, exc)
-        return None, None, 0.0
-
-
-def _download_tg_voice(tg_token: str, file_id: str) -> Tuple[Optional[str], Optional[str], float]:
-    if not tg_token or not file_id:
-        return None, None, 0.0
-    try:
-        info_url = f"https://api.telegram.org/bot{tg_token}/getFile?file_id={urllib.parse.quote(file_id)}"
-        with urllib.request.urlopen(info_url, timeout=15) as resp:
-            info = json.loads(resp.read().decode("utf-8", errors="replace"))
-        file_path = ((info.get("result") or {}).get("file_path") or "").strip()
-        if not file_path:
-            return None, None, 0.0
-        dl_url = f"https://api.telegram.org/file/bot{tg_token}/{file_path}"
-        with urllib.request.urlopen(dl_url, timeout=25) as bin_resp:
-            raw_bytes = bin_resp.read()
-        if not raw_bytes or len(raw_bytes) > 6 * 1024 * 1024:
-            return None, None, 0.0
-        dur = _get_bytes_duration_seconds(raw_bytes, suffix=".ogg")
-        return base64.b64encode(raw_bytes).decode("ascii"), "audio/ogg", dur
-    except Exception as exc:
-        logger.warning("[TG-MEDIA] Error descargando nota de voz %s: %s", file_id, exc)
-        return None, None, 0.0
-
-
 def _process_wa_events(tenant_slug: str, payload: Dict[str, Any]) -> None:
     try:
         with get_db() as conn:
             with conn.cursor() as cur:
-                cur.execute("SELECT wa_phone_id, wa_token_enc, voice_id FROM tenants WHERE slug = %s", (tenant_slug,))
+                cur.execute("SELECT wa_phone_id, wa_token_enc FROM tenants WHERE slug = %s", (tenant_slug,))
                 row = cur.fetchone()
         if not row:
             logger.warning("[WA-BG] Tenant '%s' no existe en tabla tenants.", tenant_slug)
             return
         wa_token = decrypt_secret(row.get("wa_token_enc", ""))
         phone_id = row.get("wa_phone_id", "")
-        tenant_voice_id = str(row.get("voice_id") or "es-CO-SalomeNeural")
         if not phone_id or not wa_token:
             logger.warning("[WA-BG] Tenant '%s' sin wa_phone_id o wa_token descifrable.", tenant_slug)
             return
@@ -1257,7 +1278,6 @@ def _process_wa_events(tenant_slug: str, payload: Dict[str, Any]) -> None:
                 text_body = ""
                 audio_b64 = audio_mime = image_b64 = image_mime = None
                 inbound_audio_dur = 0.0
-                was_audio = False
 
                 if msg_type == "text":
                     text_body = str((msg.get("text") or {}).get("body") or "").strip()
@@ -1271,7 +1291,6 @@ def _process_wa_events(tenant_slug: str, payload: Dict[str, Any]) -> None:
                         or ""
                     ).strip()
                 elif msg_type == "audio":
-                    was_audio = True
                     aid = str((msg.get("audio") or {}).get("id") or "").strip()
                     audio_b64, audio_mime = _download_wa_media(aid, wa_token)
                     if audio_b64:
@@ -1290,10 +1309,9 @@ def _process_wa_events(tenant_slug: str, payload: Dict[str, Any]) -> None:
                 if not text_body and not audio_b64 and not image_b64:
                     continue
 
-                if was_audio:
-                    _apply_inbound_listening_pace(inbound_audio_dur)
+                _apply_inbound_listening_pace(inbound_audio_dur)
 
-                reply = _handle_incoming_message(
+                handled = _handle_incoming_message_with_meta(
                     tenant_slug=tenant_slug,
                     channel="whatsapp",
                     sender_id=sender,
@@ -1304,14 +1322,14 @@ def _process_wa_events(tenant_slug: str, payload: Dict[str, Any]) -> None:
                     image_b64=image_b64,
                     image_mime=image_mime,
                 )
-                if reply:
-                    if was_audio:
-                        ogg_bytes, out_dur = _synthesize_reply_ogg_bytes(reply, tenant_voice_id, tenant_slug=tenant_slug)
-                        if ogg_bytes:
-                            _hold_wa_recording_pace(phone_id, wa_token, sender, out_dur)
-                            if _send_wa_voice(phone_id, wa_token, sender, ogg_bytes):
-                                continue
-                    _send_wa_text(phone_id, wa_token, sender, reply)
+                if handled:
+                    clean_reply, raw_reply, voice_id = handled
+                    ogg_bytes, out_dur = _synthesize_reply_ogg_bytes(raw_reply, voice_id, tenant_slug)
+                    if ogg_bytes:
+                        _hold_wa_recording_pace(phone_id, wa_token, sender, msg_id, out_dur)
+                        if _send_wa_voice(phone_id, wa_token, sender, ogg_bytes):
+                            continue
+                    _send_wa_text(phone_id, wa_token, sender, clean_reply)
 
 
 def _process_tg_update(tenant_slug: str, payload: Dict[str, Any]) -> None:
@@ -1321,41 +1339,51 @@ def _process_tg_update(tenant_slug: str, payload: Dict[str, Any]) -> None:
     if not chat_id:
         return
     sender_name = str((msg.get("from") or {}).get("first_name") or "").strip()
+
     try:
         with get_db() as conn:
             with conn.cursor() as cur:
-                cur.execute("SELECT tg_token_enc, voice_id FROM tenants WHERE slug = %s", (tenant_slug,))
+                cur.execute("SELECT tg_token_enc FROM tenants WHERE slug = %s", (tenant_slug,))
                 row = cur.fetchone()
         if not row:
+            logger.warning("[TG-BG] Tenant '%s' no existe en tabla tenants.", tenant_slug)
             return
         tg_token = decrypt_secret(row.get("tg_token_enc", ""))
-        tenant_voice_id = str(row.get("voice_id") or "es-CO-SalomeNeural")
-    except Exception:
+        if not tg_token:
+            logger.warning("[TG-BG] Tenant '%s' sin tg_token descifrable.", tenant_slug)
+            return
+    except Exception as exc:
+        logger.error("[TG-BG] Error cargando tenant %s: %s", tenant_slug, exc)
         return
 
     text_body = str(msg.get("text") or msg.get("caption") or "").strip()
-    audio_b64 = audio_mime = None
+    audio_b64 = audio_mime = image_b64 = image_mime = None
     inbound_audio_dur = 0.0
-    was_audio = False
 
     voice_obj = msg.get("voice") or msg.get("audio")
     if isinstance(voice_obj, dict) and voice_obj.get("file_id"):
-        was_audio = True
-        file_id = str(voice_obj.get("file_id") or "").strip()
-        audio_b64, audio_mime, inbound_audio_dur = _download_tg_voice(tg_token, file_id)
+        fid = str(voice_obj.get("file_id") or "").strip()
+        mime_hint = str(voice_obj.get("mime_type") or "audio/ogg").split(";")[0].strip() or "audio/ogg"
+        audio_b64, audio_mime, inbound_audio_dur = _download_tg_media(tg_token, fid, default_mime=mime_hint, suffix=".ogg")
         if inbound_audio_dur <= 0 and voice_obj.get("duration"):
             try:
                 inbound_audio_dur = float(voice_obj.get("duration") or 0)
             except Exception:
                 inbound_audio_dur = 0.0
 
-    if not text_body and not audio_b64:
+    photos = msg.get("photo")
+    if isinstance(photos, list) and photos:
+        best_photo = photos[-1]
+        pid = str((best_photo or {}).get("file_id") or "").strip()
+        if pid:
+            image_b64, image_mime, _ = _download_tg_media(tg_token, pid, default_mime="image/jpeg", suffix=".jpg")
+
+    if not text_body and not audio_b64 and not image_b64:
         return
 
-    if was_audio:
-        _apply_inbound_listening_pace(inbound_audio_dur)
+    _apply_inbound_listening_pace(inbound_audio_dur)
 
-    reply = _handle_incoming_message(
+    handled = _handle_incoming_message_with_meta(
         tenant_slug=tenant_slug,
         channel="telegram",
         sender_id=chat_id,
@@ -1363,15 +1391,18 @@ def _process_tg_update(tenant_slug: str, payload: Dict[str, Any]) -> None:
         text_body=text_body,
         audio_b64=audio_b64,
         audio_mime=audio_mime,
+        image_b64=image_b64,
+        image_mime=image_mime,
     )
-    if reply:
-        if was_audio:
-            ogg_bytes, out_dur = _synthesize_reply_ogg_bytes(reply, tenant_voice_id, tenant_slug=tenant_slug)
-            if ogg_bytes:
-                _hold_tg_recording_pace(tg_token, chat_id, out_dur)
-                if _send_tg_voice(tg_token, chat_id, ogg_bytes, out_dur):
-                    return
-        _send_tg_text(tg_token, chat_id, reply)
+    if handled:
+        clean_reply, raw_reply, voice_id = handled
+        ogg_bytes, out_dur = _synthesize_reply_ogg_bytes(raw_reply, voice_id, tenant_slug)
+        if ogg_bytes:
+            _hold_tg_recording_pace(tg_token, chat_id, out_dur)
+            if _send_tg_voice(tg_token, chat_id, ogg_bytes, out_dur):
+                return
+        _send_tg_text(tg_token, chat_id, clean_reply)
+
 
 # ==============================================================================
 # ENDPOINTS DE SALUD, SETUP, INVENTARIO, LICENCIAS, PROSODIA Y VOZ
