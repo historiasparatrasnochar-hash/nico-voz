@@ -791,6 +791,7 @@ def _download_wa_media(media_id: str, wa_token: str) -> Tuple[Optional[str], Opt
 
 def _send_wa_text(phone_number_id: str, wa_token: str, to_number: str, text: str) -> bool:
     if not phone_number_id or not wa_token or not to_number or not text:
+        logger.warning("[WA-SEND] Faltan datos para enviar: phone_id=%s token_ok=%s to=%s text_ok=%s", bool(phone_number_id), bool(wa_token), bool(to_number), bool(text))
         return False
     api_version = _env("WHATSAPP_API_VERSION", "v21.0")
     url = f"https://graph.facebook.com/{api_version}/{phone_number_id}/messages"
@@ -811,6 +812,10 @@ def _send_wa_text(phone_number_id: str, wa_token: str, to_number: str, text: str
         with urllib.request.urlopen(req, timeout=15) as resp:
             logger.info("[WA-SEND] OK (%s) -> %s", resp.status, to_number)
             return True
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")
+        logger.error("[WA-SEND] HTTP %s enviando a %s: %s", exc.code, to_number, err_body)
+        return False
     except Exception as exc:
         logger.error("[WA-SEND] Error enviando a %s: %s", to_number, exc)
         return False
@@ -860,9 +865,13 @@ def _process_wa_events(tenant_slug: str, payload: Dict[str, Any]) -> None:
                 cur.execute("SELECT wa_phone_id, wa_token_enc FROM tenants WHERE slug = %s", (tenant_slug,))
                 row = cur.fetchone()
         if not row:
+            logger.warning("[WA-BG] Tenant '%s' no existe en tabla tenants.", tenant_slug)
             return
         wa_token = decrypt_secret(row.get("wa_token_enc", ""))
         phone_id = row.get("wa_phone_id", "")
+        if not phone_id or not wa_token:
+            logger.warning("[WA-BG] Tenant '%s' sin wa_phone_id o wa_token descifrable.", tenant_slug)
+            return
     except Exception as exc:
         logger.error("[WA-BG] Error cargando tenant %s: %s", tenant_slug, exc)
         return
@@ -875,7 +884,11 @@ def _process_wa_events(tenant_slug: str, payload: Dict[str, Any]) -> None:
                 for c in value.get("contacts", [])
                 if c.get("wa_id")
             }
-            for msg in value.get("messages", []):
+            messages = value.get("messages", [])
+            if not messages:
+                logger.info("[WA-BG] Evento sin 'messages' (posible estado/lectura) para tenant '%s'.", tenant_slug)
+                continue
+            for msg in messages:
                 sender = str(msg.get("from") or "").strip()
                 msg_id = str(msg.get("id") or "").strip()
                 msg_type = str(msg.get("type") or "").strip()
@@ -903,6 +916,9 @@ def _process_wa_events(tenant_slug: str, payload: Dict[str, Any]) -> None:
                     img = msg.get("image") or {}
                     text_body = str(img.get("caption") or "").strip()
                     image_b64, image_mime = _download_wa_media(str(img.get("id") or "").strip(), wa_token)
+                else:
+                    logger.info("[WA-BG] Tipo de mensaje no manejado (%s) de %s.", msg_type, sender)
+                    continue
 
                 if not text_body and not audio_b64 and not image_b64:
                     continue
@@ -998,6 +1014,7 @@ def health():
                     cur.execute("SELECT 1")
             db_status = "connected"
         except Exception as exc:
+            db_status = "error"
             logger.error("[HEALTH] Error DB: %s", exc)
     return {
         "ok": True,
