@@ -1220,13 +1220,14 @@ def _process_wa_events(tenant_slug: str, payload: Dict[str, Any]) -> None:
     try:
         with get_db() as conn:
             with conn.cursor() as cur:
-                cur.execute("SELECT wa_phone_id, wa_token_enc FROM tenants WHERE slug = %s", (tenant_slug,))
+                cur.execute("SELECT wa_phone_id, wa_token_enc, voice_id FROM tenants WHERE slug = %s", (tenant_slug,))
                 row = cur.fetchone()
         if not row:
             logger.warning("[WA-BG] Tenant '%s' no existe en tabla tenants.", tenant_slug)
             return
         wa_token = decrypt_secret(row.get("wa_token_enc", ""))
         phone_id = row.get("wa_phone_id", "")
+        tenant_voice_id = str(row.get("voice_id") or "es-CO-SalomeNeural")
         if not phone_id or not wa_token:
             logger.warning("[WA-BG] Tenant '%s' sin wa_phone_id o wa_token descifrable.", tenant_slug)
             return
@@ -1272,11 +1273,16 @@ def _process_wa_events(tenant_slug: str, payload: Dict[str, Any]) -> None:
                 elif msg_type == "audio":
                     was_audio = True
                     aid = str((msg.get("audio") or {}).get("id") or "").strip()
-                    audio_b64, audio_mime, inbound_audio_dur = _download_wa_media(aid, wa_token)
+                    audio_b64, audio_mime = _download_wa_media(aid, wa_token)
+                    if audio_b64:
+                        try:
+                            inbound_audio_dur = _get_bytes_duration_seconds(base64.b64decode(audio_b64), suffix=".ogg")
+                        except Exception:
+                            inbound_audio_dur = 0.0
                 elif msg_type == "image":
                     img = msg.get("image") or {}
                     text_body = str(img.get("caption") or "").strip()
-                    image_b64, image_mime, _ = _download_wa_media(str(img.get("id") or "").strip(), wa_token)
+                    image_b64, image_mime = _download_wa_media(str(img.get("id") or "").strip(), wa_token)
                 else:
                     logger.info("[WA-BG] Tipo de mensaje no manejado (%s) de %s.", msg_type, sender)
                     continue
@@ -1287,7 +1293,7 @@ def _process_wa_events(tenant_slug: str, payload: Dict[str, Any]) -> None:
                 if was_audio:
                     _apply_inbound_listening_pace(inbound_audio_dur)
 
-                handled = _handle_incoming_message(
+                reply = _handle_incoming_message(
                     tenant_slug=tenant_slug,
                     channel="whatsapp",
                     sender_id=sender,
@@ -1298,15 +1304,14 @@ def _process_wa_events(tenant_slug: str, payload: Dict[str, Any]) -> None:
                     image_b64=image_b64,
                     image_mime=image_mime,
                 )
-                if handled:
-                    clean_reply, voice_id = handled
+                if reply:
                     if was_audio:
-                        ogg_bytes, out_dur = _synthesize_reply_ogg_bytes(clean_reply, voice_id, tenant_slug=tenant_slug)
+                        ogg_bytes, out_dur = _synthesize_reply_ogg_bytes(reply, tenant_voice_id, tenant_slug=tenant_slug)
                         if ogg_bytes:
                             _hold_wa_recording_pace(phone_id, wa_token, sender, out_dur)
                             if _send_wa_voice(phone_id, wa_token, sender, ogg_bytes):
                                 continue
-                    _send_wa_text(phone_id, wa_token, sender, clean_reply)
+                    _send_wa_text(phone_id, wa_token, sender, reply)
 
 
 def _process_tg_update(tenant_slug: str, payload: Dict[str, Any]) -> None:
@@ -1316,21 +1321,16 @@ def _process_tg_update(tenant_slug: str, payload: Dict[str, Any]) -> None:
     if not chat_id:
         return
     sender_name = str((msg.get("from") or {}).get("first_name") or "").strip()
-
     try:
         with get_db() as conn:
             with conn.cursor() as cur:
-                cur.execute("SELECT tg_token_enc FROM tenants WHERE slug = %s", (tenant_slug,))
+                cur.execute("SELECT tg_token_enc, voice_id FROM tenants WHERE slug = %s", (tenant_slug,))
                 row = cur.fetchone()
         if not row:
-            logger.warning("[TG-BG] Tenant '%s' no existe en tabla tenants.", tenant_slug)
             return
         tg_token = decrypt_secret(row.get("tg_token_enc", ""))
-        if not tg_token:
-            logger.warning("[TG-BG] Tenant '%s' sin tg_token descifrable.", tenant_slug)
-            return
-    except Exception as exc:
-        logger.error("[TG-BG] Error cargando tenant %s: %s", tenant_slug, exc)
+        tenant_voice_id = str(row.get("voice_id") or "es-CO-SalomeNeural")
+    except Exception:
         return
 
     text_body = str(msg.get("text") or msg.get("caption") or "").strip()
@@ -1355,7 +1355,7 @@ def _process_tg_update(tenant_slug: str, payload: Dict[str, Any]) -> None:
     if was_audio:
         _apply_inbound_listening_pace(inbound_audio_dur)
 
-    handled = _handle_incoming_message(
+    reply = _handle_incoming_message(
         tenant_slug=tenant_slug,
         channel="telegram",
         sender_id=chat_id,
@@ -1364,16 +1364,14 @@ def _process_tg_update(tenant_slug: str, payload: Dict[str, Any]) -> None:
         audio_b64=audio_b64,
         audio_mime=audio_mime,
     )
-    if handled:
-        clean_reply, voice_id = handled
+    if reply:
         if was_audio:
-            ogg_bytes, out_dur = _synthesize_reply_ogg_bytes(clean_reply, voice_id, tenant_slug=tenant_slug)
+            ogg_bytes, out_dur = _synthesize_reply_ogg_bytes(reply, tenant_voice_id, tenant_slug=tenant_slug)
             if ogg_bytes:
                 _hold_tg_recording_pace(tg_token, chat_id, out_dur)
                 if _send_tg_voice(tg_token, chat_id, ogg_bytes, out_dur):
                     return
-        _send_tg_text(tg_token, chat_id, clean_reply)
-
+        _send_tg_text(tg_token, chat_id, reply)
 
 # ==============================================================================
 # ENDPOINTS DE SALUD, SETUP, INVENTARIO, LICENCIAS, PROSODIA Y VOZ
