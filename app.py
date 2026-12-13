@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-NICO-CORE v2.2.0 // Motor Multi-Cliente 24/7
+NICO-CORE v2.3.0 // Motor Multi-Cliente 24/7 con Prosodia Emocional Persistente
 (Supabase PostgreSQL + WhatsApp + Telegram + Voz Emocional Single-Pass + Candado de Género Nicole/NICO + Licencias)
 Render + Docker + FastAPI + Edge-TTS + FFmpeg + Psycopg3 + AES-256-GCM
 """
@@ -32,9 +32,9 @@ import psycopg
 from psycopg.rows import dict_row
 from pydantic import BaseModel
 
-SERVICE_VERSION = "2.2.0"
+SERVICE_VERSION = "2.3.0"
 SERVICE_NAME = "nico-core"
-app = FastAPI(title="NICO-CORE v2.2.0", version=SERVICE_VERSION)
+app = FastAPI(title="NICO-CORE v2.3.0", version=SERVICE_VERSION)
 
 logger = logging.getLogger("nico_core")
 if not logger.handlers:
@@ -96,7 +96,7 @@ def decrypt_secret(token_b64: str) -> str:
 
 
 # ==============================================================================
-# BASE DE DATOS POSTGRESQL (SUPABASE)
+# BASE DE DATOS POSTGRESQL (SUPABASE) — CON MEMORIA PROSÓDICA PERSISTENTE
 # ==============================================================================
 
 @contextmanager
@@ -176,6 +176,15 @@ def init_db() -> bool:
                         summary TEXT NOT NULL,
                         acknowledged BOOLEAN NOT NULL DEFAULT FALSE,
                         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    );
+
+                    CREATE TABLE IF NOT EXISTS prosody_profiles (
+                        tenant_slug TEXT PRIMARY KEY REFERENCES tenants(slug) ON DELETE CASCADE,
+                        base_emotion TEXT NOT NULL DEFAULT 'complice',
+                        rate_offset INTEGER NOT NULL DEFAULT 0,
+                        pitch_offset INTEGER NOT NULL DEFAULT 0,
+                        style_notes TEXT DEFAULT '',
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                     );
                     """
                 )
@@ -263,7 +272,7 @@ def evaluate_license(tenant: Dict[str, Any]) -> Dict[str, Any]:
 
 
 # ==============================================================================
-# MOTOR DE VOZ EMOCIONAL SINGLE-PASS + CANDADO DE GENERO (NICOLE / NICO)
+# MOTOR DE VOZ EMOCIONAL SINGLE-PASS + PROSODIA HUMANA + CANDADO DE GENERO
 # ==============================================================================
 
 CATALOGO_VOCES: Dict[str, List[str]] = {
@@ -293,37 +302,43 @@ FALLBACK_VOICE = {
 
 EMOTION_PROFILES: Dict[str, Dict[str, Any]] = {
     "entusiasmo": {
-        "rate_delta": 5,
-        "pitch_delta": 2,
+        "rate_delta": 6,
+        "pitch_delta": 3,
         "eq_female": "highpass=f=85,equalizer=f=220:t=q:w=1.1:g=1.6,equalizer=f=3000:t=q:w=1.2:g=1.8,equalizer=f=4800:t=q:w=1.6:g=-1.8",
         "eq_male": "highpass=f=70,equalizer=f=160:t=q:w=1.2:g=1.8,equalizer=f=2800:t=q:w=1.2:g=1.5,equalizer=f=4600:t=q:w=1.5:g=-1.8",
     },
     "complice": {
-        "rate_delta": 3,
-        "pitch_delta": 1,
+        "rate_delta": 2,
+        "pitch_delta": 0,
         "eq_female": "highpass=f=85,equalizer=f=200:t=q:w=1.1:g=2.4,equalizer=f=4600:t=q:w=1.6:g=-2.2,equalizer=f=8500:t=q:w=1.2:g=1.0",
         "eq_male": "highpass=f=70,equalizer=f=150:t=q:w=1.2:g=2.5,equalizer=f=4500:t=q:w=1.5:g=-2.2",
     },
     "pensativo": {
-        "rate_delta": -4,
-        "pitch_delta": -1,
+        "rate_delta": -5,
+        "pitch_delta": -2,
         "eq_female": "highpass=f=85,equalizer=f=210:t=q:w=1.1:g=1.8,equalizer=f=4200:t=q:w=1.5:g=-2.6",
         "eq_male": "highpass=f=70,equalizer=f=145:t=q:w=1.2:g=2.0,equalizer=f=4000:t=q:w=1.5:g=-2.5",
     },
     "empatia": {
-        "rate_delta": -5,
+        "rate_delta": -6,
         "pitch_delta": -2,
         "eq_female": "highpass=f=85,equalizer=f=200:t=q:w=1.1:g=2.2,equalizer=f=4400:t=q:w=1.6:g=-2.8",
         "eq_male": "highpass=f=70,equalizer=f=140:t=q:w=1.2:g=2.4,equalizer=f=4200:t=q:w=1.5:g=-2.6",
     },
     "cierre": {
-        "rate_delta": 1,
-        "pitch_delta": 0,
+        "rate_delta": 0,
+        "pitch_delta": -1,
         "eq_female": "highpass=f=90,equalizer=f=210:t=q:w=1.1:g=1.6,equalizer=f=2600:t=q:w=1.2:g=1.2,equalizer=f=4600:t=q:w=1.6:g=-2.0",
         "eq_male": "highpass=f=75,equalizer=f=155:t=q:w=1.2:g=2.0,equalizer=f=2400:t=q:w=1.2:g=1.2,equalizer=f=4500:t=q:w=1.5:g=-2.0",
     },
+    "alerta": {
+        "rate_delta": 7,
+        "pitch_delta": 2,
+        "eq_female": "highpass=f=85,equalizer=f=220:t=q:w=1.1:g=1.6,equalizer=f=3000:t=q:w=1.2:g=1.8,equalizer=f=4800:t=q:w=1.6:g=-1.8",
+        "eq_male": "highpass=f=70,equalizer=f=160:t=q:w=1.2:g=1.8,equalizer=f=2800:t=q:w=1.2:g=1.5,equalizer=f=4600:t=q:w=1.5:g=-1.8",
+    },
     "neutral": {
-        "rate_delta": 2,
+        "rate_delta": 1,
         "pitch_delta": 0,
         "eq_female": "highpass=f=85,equalizer=f=210:t=q:w=1.1:g=2.0,equalizer=f=4600:t=q:w=1.6:g=-2.2,equalizer=f=8500:t=q:w=1.2:g=1.2",
         "eq_male": "highpass=f=70,equalizer=f=150:t=q:w=1.2:g=2.2,equalizer=f=4500:t=q:w=1.5:g=-2.2",
@@ -351,6 +366,15 @@ class TTSRequest(BaseModel):
     cue: Optional[str] = None
     mode: Optional[str] = None
     secret: Optional[str] = None
+    tenant_slug: Optional[str] = None
+
+
+class ProsodyUpdateRequest(BaseModel):
+    slug: str = "plaxebo39"
+    base_emotion: str = "complice"
+    rate_offset: int = 0
+    pitch_offset: int = 0
+    style_notes: str = ""
 
 
 def _cop_to_spoken(match: re.Match) -> str:
@@ -428,7 +452,45 @@ def _resolve_persona(voice_id: str, business_name: str) -> Dict[str, Any]:
     }
 
 
-def extract_emotion_and_cue(raw_text: str, explicit_emo: Optional[str] = None, explicit_cue: Optional[str] = None) -> Tuple[str, Optional[str]]:
+def _get_prosody_profile(tenant_slug: str) -> Dict[str, Any]:
+    default_prof = {
+        "base_emotion": "complice",
+        "rate_offset": 0,
+        "pitch_offset": 0,
+        "style_notes": "",
+    }
+    slug = re.sub(r"[^a-z0-9_-]", "", str(tenant_slug or "").strip().lower())
+    if not slug or not _env("DATABASE_URL"):
+        return default_prof
+    try:
+        with get_db() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT base_emotion, rate_offset, pitch_offset, style_notes FROM prosody_profiles WHERE tenant_slug = %s",
+                    (slug,),
+                )
+                row = cur.fetchone()
+                if row:
+                    emo = str(row.get("base_emotion") or "complice").lower()
+                    if emo not in EMOTION_PROFILES:
+                        emo = "complice"
+                    return {
+                        "base_emotion": emo,
+                        "rate_offset": max(-8, min(8, int(row.get("rate_offset") or 0))),
+                        "pitch_offset": max(-4, min(4, int(row.get("pitch_offset") or 0))),
+                        "style_notes": str(row.get("style_notes") or "").strip(),
+                    }
+    except Exception as exc:
+        logger.debug("[PROSODY] No se pudo leer perfil persistente para %s: %s", slug, exc)
+    return default_prof
+
+
+def extract_emotion_and_cue(
+    raw_text: str,
+    explicit_emo: Optional[str] = None,
+    explicit_cue: Optional[str] = None,
+    default_emotion: str = "complice",
+) -> Tuple[str, Optional[str]]:
     emo = (explicit_emo or "").strip().lower()
     if emo not in EMOTION_PROFILES:
         m_emo = _EMO_TAG_RE.search(raw_text or "")
@@ -436,14 +498,25 @@ def extract_emotion_and_cue(raw_text: str, explicit_emo: Optional[str] = None, e
             emo = m_emo.group(1).lower()
         else:
             low = str(raw_text or "").lower()
-            emo = "cierre" if any(m in low for m in _CLOSE_MARKERS) else "complice"
+            if any(m in low for m in _CLOSE_MARKERS):
+                emo = "cierre"
+            elif any(w in low for w in ("cuidado", "urgente", "atención", "atencion", "ojo", "alerta", "error", "falla")):
+                emo = "alerta"
+            elif any(w in low for w in ("entiendo", "lamento", "tranquilo", "tranquila", "calma", "te acompaño")):
+                emo = "empatia"
+            elif any(w in low for w in ("pensemos", "analicemos", "revisemos", "a ver", "veamos")):
+                emo = "pensativo"
+            elif any(w in low for w in ("genial", "excelente", "qué buena", "que buena", "maravilla", "me encanta", "¡")):
+                emo = "entusiasmo"
+            else:
+                emo = default_emotion if default_emotion in EMOTION_PROFILES else "complice"
 
     cue = (explicit_cue or "").strip().lower() or None
     if not cue:
         m_cue = _CUE_TAG_RE.search(raw_text or "")
         if m_cue:
             cue = m_cue.group(1).lower()
-    if emo == "cierre":
+    if emo in ("cierre", "alerta"):
         cue = None
     return emo, cue
 
@@ -592,6 +665,7 @@ def _call_gemini(
     audio_mime: Optional[str] = None,
     image_b64: Optional[str] = None,
     image_mime: Optional[str] = None,
+    prosody_profile: Optional[Dict[str, Any]] = None,
 ) -> str:
     api_key = _env("GEMINI_API_KEY")
     if not api_key:
@@ -606,11 +680,22 @@ def _call_gemini(
 
     persona = _resolve_persona(tenant.get("voice_id", "es-CO-SalomeNeural"), tenant["business_name"])
     base_prompt = (tenant.get("system_prompt") or "").strip() or persona["default_prompt"]
+    prof_data = prosody_profile or _get_prosody_profile(tenant.get("slug", ""))
+
+    prosody_rules = (
+        "DINÁMICA PROSÓDICA HUMANA (PERSISTENTE):\n"
+        "- Habla como persona real conversando, alternando ritmo natural, pausas suaves y calidez según el contexto.\n"
+        "- Cuando haya entusiasmo o alegría, sube un poco la energía y el tono; cuando haya reflexión, calma o empatía, baja el ritmo y hazlo más grave y sereno; al cerrar o dar datos firmes, habla claro y seguro.\n"
+        f"- Perfil base guardado del negocio: emoción={prof_data.get('base_emotion', 'complice')}, "
+        f"ajuste_ritmo={prof_data.get('rate_offset', 0):+d}%, ajuste_tono={prof_data.get('pitch_offset', 0):+d}Hz."
+    )
+    if prof_data.get("style_notes"):
+        prosody_rules += f"\n- Notas de estilo guardadas: {prof_data['style_notes']}"
 
     control_rules = (
         "REGLAS DE SALIDA:\n"
         "- Inicia tu respuesta con exactamente una etiqueta emocional invisible según el contexto: "
-        "[EMO:entusiasmo], [EMO:complice], [EMO:pensativo], [EMO:empatia] o [EMO:cierre].\n"
+        "[EMO:entusiasmo], [EMO:complice], [EMO:pensativo], [EMO:empatia], [EMO:alerta] o [EMO:cierre].\n"
         "- Si el momento es muy natural para ello (y no es cierre de precio), puedes sumar [RISA], [HM] o [RESPIRO] justo después.\n"
         "- Responde en 1 a 3 frases fluidas para hablar, sin listas con viñetas ni paréntesis.\n"
         "- Si el cliente confirma compra, pide datos de pago o pide despacho, incluye al final exactamente la etiqueta [ALERTA: resumen corto del pedido]."
@@ -619,6 +704,7 @@ def _call_gemini(
     system_text = (
         f"{base_prompt}\n\n"
         f"{persona['gender_lock']}\n\n"
+        f"{prosody_rules}\n\n"
         f"{control_rules}\n\n"
         f"INVENTARIO REAL DISPONIBLE:\n{inv_block}"
     )
@@ -680,6 +766,7 @@ def _handle_incoming_message(
     image_b64: Optional[str] = None,
     image_mime: Optional[str] = None,
 ) -> Optional[str]:
+    prosody_prof = _get_prosody_profile(tenant_slug)
     with get_db() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT * FROM tenants WHERE slug = %s", (tenant_slug,))
@@ -718,6 +805,7 @@ def _handle_incoming_message(
         audio_mime=audio_mime,
         image_b64=image_b64,
         image_mime=image_mime,
+        prosody_profile=prosody_prof,
     )
 
     alert_match = re.search(r"\[\s*ALERTA\s*:\s*([^\]]+)\]", reply, flags=re.I)
@@ -969,7 +1057,7 @@ def _process_tg_update(tenant_slug: str, payload: Dict[str, Any]) -> None:
 
 
 # ==============================================================================
-# ENDPOINTS DE SALUD, SETUP, INVENTARIO, LICENCIAS Y VOZ
+# ENDPOINTS DE SALUD, SETUP, INVENTARIO, LICENCIAS, PROSODIA Y VOZ
 # ==============================================================================
 
 class SetupRequest(BaseModel):
@@ -1036,6 +1124,54 @@ def list_voices():
     }
 
 
+@app.get("/api/prosody/{slug}")
+def read_prosody(slug: str, x_admin_secret: Optional[str] = Header(default=None)):
+    _verify_admin_secret(x_admin_secret)
+    clean_slug = re.sub(r"[^a-z0-9_-]", "", slug.lower().strip())
+    prof = _get_prosody_profile(clean_slug)
+    return {"ok": True, "slug": clean_slug, "prosody": prof}
+
+
+@app.post("/api/prosody/{slug}")
+def save_prosody(slug: str, req: ProsodyUpdateRequest, x_admin_secret: Optional[str] = Header(default=None)):
+    _verify_admin_secret(x_admin_secret)
+    clean_slug = re.sub(r"[^a-z0-9_-]", "", slug.lower().strip())
+    if not clean_slug:
+        raise HTTPException(status_code=400, detail="slug inválido")
+    emo = req.base_emotion.lower().strip()
+    if emo not in EMOTION_PROFILES:
+        emo = "complice"
+    rate_off = max(-8, min(8, int(req.rate_offset)))
+    pitch_off = max(-4, min(4, int(req.pitch_offset)))
+    notes = req.style_notes.strip()
+
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO prosody_profiles (tenant_slug, base_emotion, rate_offset, pitch_offset, style_notes, updated_at)
+                VALUES (%s,%s,%s,%s,%s,NOW())
+                ON CONFLICT (tenant_slug) DO UPDATE SET
+                    base_emotion = EXCLUDED.base_emotion,
+                    rate_offset = EXCLUDED.rate_offset,
+                    pitch_offset = EXCLUDED.pitch_offset,
+                    style_notes = EXCLUDED.style_notes,
+                    updated_at = NOW()
+                """,
+                (clean_slug, emo, rate_off, pitch_off, notes),
+            )
+    return {
+        "ok": True,
+        "slug": clean_slug,
+        "prosody": {
+            "base_emotion": emo,
+            "rate_offset": rate_off,
+            "pitch_offset": pitch_off,
+            "style_notes": notes,
+        },
+    }
+
+
 @app.post("/api/setup")
 def setup_tenant(req: SetupRequest, x_admin_secret: Optional[str] = Header(default=None)):
     _verify_admin_secret(x_admin_secret)
@@ -1099,6 +1235,14 @@ def setup_tenant(req: SetupRequest, x_admin_secret: Optional[str] = Header(defau
                         expires_at,
                     ),
                 )
+            cur.execute(
+                """
+                INSERT INTO prosody_profiles (tenant_slug, base_emotion, rate_offset, pitch_offset, style_notes, updated_at)
+                VALUES (%s, 'complice', 0, 0, '', NOW())
+                ON CONFLICT (tenant_slug) DO NOTHING
+                """,
+                (slug,),
+            )
             tenant = cur.fetchone()
 
     tg_hook_ok = _set_tg_webhook(req.tg_token.strip(), slug) if req.tg_token.strip() else False
@@ -1187,6 +1331,7 @@ def get_tenant_state(slug: str, x_admin_secret: Optional[str] = Header(default=N
         "slug": slug,
         "business_name": tenant["business_name"],
         "persona": {"name": persona["name"], "gender": persona["gender"], "voice_id": persona["voice_id"]},
+        "prosody": _get_prosody_profile(slug),
         "license": lic,
         "alerts": alerts,
     }
@@ -1209,15 +1354,27 @@ async def synthesize_voice(req: TTSRequest, x_voice_secret: Optional[str] = Head
         if not provided or not hmac.compare_digest(provided, voice_secret):
             raise HTTPException(status_code=401, detail="No autorizado")
 
-    emotion, cue = extract_emotion_and_cue(req.text, req.emotion, req.cue)
+    saved_prof = _get_prosody_profile(req.tenant_slug or _env("DEFAULT_TENANT_SLUG", "plaxebo39"))
+    emotion, cue = extract_emotion_and_cue(
+        req.text,
+        req.emotion,
+        req.cue,
+        default_emotion=saved_prof.get("base_emotion", "complice"),
+    )
     cleaned = clean_voice_text(req.text)
     if not cleaned:
         raise HTTPException(status_code=400, detail="Texto vacío")
 
     voice_id, is_female = _normalize_voice_id(req.voice)
     prof = EMOTION_PROFILES.get(emotion, EMOTION_PROFILES["neutral"])
-    rate_num = max(-15, min(20, _parse_rate_num(req.rate, 3) + prof["rate_delta"]))
-    pitch_num = max(-8, min(8, _parse_pitch_num(req.pitch, 0) + prof["pitch_delta"]))
+    rate_num = max(
+        -15,
+        min(20, _parse_rate_num(req.rate, 3) + prof["rate_delta"] + int(saved_prof.get("rate_offset", 0))),
+    )
+    pitch_num = max(
+        -8,
+        min(8, _parse_pitch_num(req.pitch, 0) + prof["pitch_delta"] + int(saved_prof.get("pitch_offset", 0))),
+    )
     rate_str = f"{rate_num:+d}%"
     pitch_str = f"{pitch_num:+d}Hz"
     cue_asset = _resolve_cue_asset(cue, is_female)
@@ -1249,6 +1406,8 @@ async def synthesize_voice(req: TTSRequest, x_voice_secret: Optional[str] = Head
             "persona": "Nicole" if is_female else "NICO",
             "gender": "female" if is_female else "male",
             "emotion": emotion,
+            "rate": rate_str,
+            "pitch": pitch_str,
             "cue_used": cue if cue_asset else None,
             "duration": duration,
             "ogg_base64": b64_audio,
