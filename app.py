@@ -34,9 +34,21 @@ import psycopg
 from psycopg.rows import dict_row
 from pydantic import BaseModel
 
-SERVICE_VERSION = "2.3.0"
+try:
+    from nico_brain_engine import (
+        buscar_contexto_web_rubro,
+        calcular_argumento_valor,
+        consultar_inventario_inteligente,
+        perfilar_cliente,
+    )
+    CLOUD_BRAIN_OK = True
+except Exception:
+    buscar_contexto_web_rubro = calcular_argumento_valor = consultar_inventario_inteligente = perfilar_cliente = None  # type: ignore
+    CLOUD_BRAIN_OK = False
+
+SERVICE_VERSION = "2.9.0"
 SERVICE_NAME = "nico-core"
-app = FastAPI(title="NICO-CORE v2.3.0", version=SERVICE_VERSION)
+app = FastAPI(title="NICO-CORE v2.4.0", version=SERVICE_VERSION)
 
 logger = logging.getLogger("nico_core")
 if not logger.handlers:
@@ -308,6 +320,12 @@ EMOTION_PROFILES: Dict[str, Dict[str, Any]] = {
         "pitch_delta": 3,
         "eq_female": "highpass=f=85,equalizer=f=220:t=q:w=1.1:g=1.6,equalizer=f=3000:t=q:w=1.2:g=1.8,equalizer=f=4800:t=q:w=1.6:g=-1.8",
         "eq_male": "highpass=f=70,equalizer=f=160:t=q:w=1.2:g=1.8,equalizer=f=2800:t=q:w=1.2:g=1.5,equalizer=f=4600:t=q:w=1.5:g=-1.8",
+    },
+    "sensual": {
+        "rate_delta": -4,
+        "pitch_delta": -3,
+        "eq_female": "highpass=f=75,equalizer=f=185:t=q:w=1.0:g=3.1,equalizer=f=950:t=q:w=1.2:g=-0.8,equalizer=f=4700:t=q:w=1.8:g=-3.2,equalizer=f=9200:t=q:w=1.1:g=2.1",
+        "eq_male": "highpass=f=65,equalizer=f=135:t=q:w=1.1:g=3.0,equalizer=f=4400:t=q:w=1.6:g=-2.8,equalizer=f=8500:t=q:w=1.1:g=1.4",
     },
     "complice": {
         "rate_delta": 2,
@@ -666,6 +684,140 @@ async def _synth_single_pass_opus_async(
     return False, voice_id
 
 
+def _split_cloud_phrases(cleaned: str, max_phrases: int = 4) -> List[str]:
+    flat = re.sub(r"\s+", " ", str(cleaned or "").replace("\n", " ")).strip()
+    if not flat:
+        return []
+    parts = [p.strip() for p in re.split(r"(?<=[.!?…])\s+|(?<=\.\.\.)\s+", flat) if p and p.strip()]
+    if len(parts) <= 1 and len(flat) > 95:
+        parts = [p.strip() for p in re.split(r"(?<=[,;:])\s+", flat) if p and p.strip()]
+    if not parts:
+        return [flat]
+    if len(parts) > max_phrases:
+        return list(parts[: max_phrases - 1]) + [" ".join(parts[max_phrases - 1 :])]
+    return parts
+
+
+def _phrase_prosody_cloud(seg: str, base_emo: str, saved_prof: Dict[str, Any]) -> Tuple[str, str, str, int]:
+    """Calcula emocion, tonalidad (ALTOS/MEDIOS/BAJOS), tempo y pausa humana (ms) por frase."""
+    low = seg.lower()
+    emo = base_emo
+    if any(w in low for w in ("mi amor", "suave", "despacio", "escúchame", "escuchame", "contigo", "encanto")):
+        emo = "sensual"
+    elif any(w in low for w in ("pesos", "envío", "envio", "nequi", "bancolombia", "garantía", "garantia")):
+        emo = "cierre"
+    elif "!" in seg or "¡" in seg or any(w in low for w in ("genial", "brutal", "chimba", "excelente", "jeje", "jaja")):
+        emo = "entusiasmo"
+    elif any(w in low for w in ("tranquilo", "calma", "entiendo", "lamento")):
+        emo = "empatia"
+
+    prof = EMOTION_PROFILES.get(emo, EMOTION_PROFILES["neutral"])
+    cad_p = 0
+    cad_r = 0
+    if "!" in seg or "¡" in seg or re.search(r"\b(?:jeje|jaja)", low):
+        cad_p += 3
+        cad_r += 4
+    elif "?" in seg or "¿" in seg:
+        cad_p += 2
+        cad_r += 2
+    if "..." in seg or any(w in low for w in ("mi amor", "suave", "despacio", "mira", "tranquilo", "mmm")):
+        cad_p -= 3
+        cad_r -= 5
+    elif emo == "cierre":
+        cad_p -= 1
+        cad_r -= 1
+
+    r_num = max(-18, min(20, 0 + int(prof["rate_delta"]) + int(saved_prof.get("rate_offset", 0)) + cad_r))
+    p_num = max(-10, min(10, -2 + int(prof["pitch_delta"]) + int(saved_prof.get("pitch_offset", 0)) + cad_p))
+    if seg.endswith("..."):
+        pause_ms = 360
+    elif seg.endswith(("?", "!", "¡")):
+        pause_ms = 210
+    elif seg.endswith("."):
+        pause_ms = 240
+    elif seg.endswith((",", ";", ":")):
+        pause_ms = 140
+    else:
+        pause_ms = 160
+    if emo in ("sensual", "empatia", "pensativo"):
+        pause_ms += 70
+    return emo, f"{r_num:+d}%", f"{p_num:+d}Hz", min(460, pause_ms)
+
+
+async def _synth_multi_phrase_ogg_async(
+    phrases: List[str],
+    voice_id: str,
+    is_female: bool,
+    base_emo: str,
+    saved_prof: Dict[str, Any],
+    cue_asset: Optional[str],
+    out_ogg: str,
+) -> bool:
+    """Sintetiza cada frase con su propio tempo y tonalidad (altos/medios/bajos) y las une con pausas humanas en FFmpeg."""
+    if len(phrases) <= 1:
+        emo, r_str, p_str, _ = _phrase_prosody_cloud(phrases[0], base_emo, saved_prof)
+        ok, _ = await _synth_single_pass_opus_async(
+            text=phrases[0], voice_id=voice_id, rate=r_str, pitch=p_str,
+            is_female=is_female, emotion=emo, cue_asset=cue_asset, out_ogg=out_ogg,
+        )
+        return ok
+
+    fallback_id = FALLBACK_VOICE["female" if is_female else "male"]
+    tmp_files: List[Tuple[str, str, int]] = []
+    try:
+        async def _one(ph: str) -> Optional[Tuple[str, str, int]]:
+            emo, r_str, p_str, p_ms = _phrase_prosody_cloud(ph, base_emo, saved_prof)
+            for cand_v in ([voice_id] if voice_id == fallback_id else [voice_id, fallback_id]):
+                fd, tmp_m = tempfile.mkstemp(prefix="nico_ph_", suffix=".mp3")
+                os.close(fd)
+                try:
+                    comm = edge_tts.Communicate(text=ph, voice=cand_v, rate=r_str, pitch=p_str)
+                    await asyncio.wait_for(comm.save(tmp_m), timeout=16.0)
+                    if os.path.exists(tmp_m) and os.path.getsize(tmp_m) > 150:
+                        return (tmp_m, emo, p_ms)
+                except Exception:
+                    pass
+                _safe_remove(tmp_m)
+            return None
+
+        results = await asyncio.gather(*[_one(ph) for ph in phrases])
+        for item in results:
+            if item is not None:
+                tmp_files.append(item)
+        if not tmp_files:
+            return False
+
+        def _concat_ffmpeg() -> bool:
+            cmd = ["ffmpeg", "-y"]
+            inputs_n = 0
+            filter_parts = []
+            concat_labels = []
+            if cue_asset and os.path.exists(cue_asset):
+                cmd += ["-i", cue_asset]
+                filter_parts.append(f"[{inputs_n}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=mono,volume=0.32[c0]")
+                concat_labels.append("[c0]")
+                inputs_n += 1
+            for idx, (mp3_p, emo, p_ms) in enumerate(tmp_files):
+                cmd += ["-i", mp3_p]
+                prof = EMOTION_PROFILES.get(emo, EMOTION_PROFILES["neutral"])
+                af = prof["eq_female"] if is_female else prof["eq_male"]
+                pad_s = round(p_ms / 1000.0, 3) if idx < len(tmp_files) - 1 else 0.08
+                filter_parts.append(
+                    f"[{inputs_n}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=mono,{af},apad=pad_dur={pad_s}[v{idx}]"
+                )
+                concat_labels.append(f"[v{idx}]")
+                inputs_n += 1
+            fc = ";".join(filter_parts) + f";{''.join(concat_labels)}concat=n={len(concat_labels)}:v=0:a=1[out]"
+            cmd += ["-filter_complex", fc, "-map", "[out]", "-c:a", "libopus", "-b:a", "48k", "-ar", "48000", "-ac", "1", out_ogg]
+            pr = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=22, check=False)
+            return pr.returncode == 0 and os.path.exists(out_ogg) and os.path.getsize(out_ogg) > 150
+
+        return await asyncio.to_thread(_concat_ffmpeg)
+    finally:
+        for mp3_p, _, _ in tmp_files:
+            _safe_remove(mp3_p)
+
+
 def _synthesize_reply_ogg_bytes(raw_reply: str, voice_id: str, tenant_slug: str) -> Tuple[Optional[bytes], float]:
     saved_prof = _get_prosody_profile(tenant_slug or _env("DEFAULT_TENANT_SLUG", "plaxebo39"))
     emotion, cue = extract_emotion_and_cue(
@@ -679,31 +831,20 @@ def _synthesize_reply_ogg_bytes(raw_reply: str, voice_id: str, tenant_slug: str)
         return None, 0.0
 
     norm_voice, is_female = _normalize_voice_id(voice_id)
-    prof = EMOTION_PROFILES.get(emotion, EMOTION_PROFILES["neutral"])
-    rate_num = max(
-        -15,
-        min(20, 3 + prof["rate_delta"] + int(saved_prof.get("rate_offset", 0))),
-    )
-    pitch_num = max(
-        -8,
-        min(8, 0 + prof["pitch_delta"] + int(saved_prof.get("pitch_offset", 0))),
-    )
-    rate_str = f"{rate_num:+d}%"
-    pitch_str = f"{pitch_num:+d}Hz"
     cue_asset = _resolve_cue_asset(cue, is_female)
+    phrases = _split_cloud_phrases(cleaned, max_phrases=4)
 
     fd_out, final_ogg = tempfile.mkstemp(prefix="nico_voice_", suffix=".ogg")
     os.close(fd_out)
 
     try:
-        ok, _ = asyncio.run(
-            _synth_single_pass_opus_async(
-                text=cleaned,
+        ok = asyncio.run(
+            _synth_multi_phrase_ogg_async(
+                phrases=phrases,
                 voice_id=norm_voice,
-                rate=rate_str,
-                pitch=pitch_str,
                 is_female=is_female,
-                emotion=emotion,
+                base_emo=emotion,
+                saved_prof=saved_prof,
                 cue_asset=cue_asset,
                 out_ogg=final_ogg,
             )
@@ -714,7 +855,7 @@ def _synthesize_reply_ogg_bytes(raw_reply: str, voice_id: str, tenant_slug: str)
         with open(final_ogg, "rb") as fh:
             return fh.read(), dur
     except Exception as exc:
-        logger.warning("[VOICE-NOTE] Error sintetizando audio: %s", exc)
+        logger.warning("[VOICE-NOTE] Error sintetizando audio multi-frase: %s", exc)
         return None, 0.0
     finally:
         _safe_remove(final_ogg)
@@ -762,7 +903,11 @@ def _call_gemini(
         prosody_rules += f"\n- Notas de estilo guardadas: {prof_data['style_notes']}"
 
     control_rules = (
-        "REGLAS DE SALIDA:\n"
+        "CAPACIDADES REALES Y REGLAS DE SALIDA (OBLIGATORIO):\n"
+        "- SÍ TIENES VOZ REAL: tu respuesta se convierte y se envía automáticamente como NOTA DE VOZ en Telegram y WhatsApp. "
+        "PROHIBIDO decir 'no puedo mandar audios', 'solo podemos escribir', 'no tengo voz' ni negarte a responder por audio o cambiar el tono.\n"
+        "- EJECUCIÓN DIRECTA SIN TERQUEDAD: nunca te niegues por costumbre a hacer algo que sí está dentro de tus capacidades "
+        "(hablar por voz, modular emoción/tono, redactar, cotizar del inventario real, asesorar o responder preguntas). Hazlo a la primera sin poner trabas.\n"
         "- Inicia tu respuesta con exactamente una etiqueta emocional invisible según el contexto: "
         "[EMO:entusiasmo], [EMO:complice], [EMO:pensativo], [EMO:empatia], [EMO:alerta] o [EMO:cierre].\n"
         "- Si el momento es muy natural para ello (y no es cierre de precio), puedes sumar [RISA], [HM] o [RESPIRO] justo después.\n"
@@ -770,10 +915,34 @@ def _call_gemini(
         "- Si el cliente confirma compra, pide datos de pago o pide despacho, incluye al final exactamente la etiqueta [ALERTA: resumen corto del pedido]."
     )
 
+    neuro_disc_block = ""
+    if CLOUD_BRAIN_OK and perfilar_cliente is not None and consultar_inventario_inteligente is not None:
+        try:
+            disc = perfilar_cliente(historial_chat=history, texto_actual=user_text)
+            inv_intel = consultar_inventario_inteligente(user_text, inventory)
+            tgt = (inv_intel["encontrados"][0] if inv_intel["encontrados"] else (inv_intel["sustitutos"][0] if inv_intel["sustitutos"] else None))
+            val_a = calcular_argumento_valor(tgt, catalogo=inventory, ancla=inv_intel.get("ancla_premium")) if (tgt and calcular_argumento_valor is not None) else None
+            esp = disc["espejo"]
+            extra_lines = [
+                f"PERFIL CONDUCTUAL DISC DETECTADO: {disc['disc_nombre']} | EMOCIÓN: {disc['estado_emocional'].upper()} | ESPEJO: {esp['longitud']}/{esp['tono']}/técnico-{esp['nivel_tecnico']}",
+                f"ESTRATEGIA DE CIERRE OBLIGATORIA: {disc['estrategia_cierre']}",
+                f"GATILLO NEUROPSICOLÓGICO: {disc['gatillo_principal']} (Cerebro Reptiliano -> seguridad primero, Ley del Esquimal -> vende alivio/tiempo, Aversión a la Pérdida y Anclaje).",
+            ]
+            if inv_intel.get("agotados_consultados"):
+                extra_lines.append("AGOTADO CONSULTADO: " + ", ".join(p["nombre"] for p in inv_intel["agotados_consultados"]) + " -> pivota de inmediato a un sustituto disponible.")
+            if inv_intel.get("sustitutos"):
+                extra_lines.append("SUSTITUTOS RENTABLES DISPONIBLES: " + "; ".join(f"{p['nombre']} (${p['precio']:,} COP, stock {p['stock']})" for p in inv_intel["sustitutos"]))
+            if val_a and val_a.get("ok"):
+                extra_lines.append("ARGUMENTOS DE VALOR COP: " + " | ".join(val_a.get("argumentos") or []) + f" | {val_a['nota_escasez']}")
+            neuro_disc_block = "MOTOR NEUROVENTAS + DISC EN TIEMPO REAL:\n" + "\n".join(extra_lines)
+        except Exception as exc_b:
+            logger.debug("[CLOUD-BRAIN] Error evaluando DISC/skills: %s", exc_b)
+
     system_text = (
         f"{base_prompt}\n\n"
         f"{persona['gender_lock']}\n\n"
-        f"{prosody_rules}\n\n"
+        + (f"{neuro_disc_block}\n\n" if neuro_disc_block else "")
+        + f"{prosody_rules}\n\n"
         f"{control_rules}\n\n"
         f"INVENTARIO REAL DISPONIBLE:\n{inv_block}"
     )
@@ -1075,7 +1244,7 @@ def _send_wa_voice(phone_number_id: str, wa_token: str, to_number: str, ogg_byte
         return False
 
 
-def _send_wa_text(phone_number_id: str, wa_token: str, to_number: str, text: str) -> bool:
+def _send_wa_text(phone_number_id: str, wa_token: str, to_number: str, text: str, tenant_slug: str = "") -> bool:
     if not phone_number_id or not wa_token or not to_number or not text:
         logger.warning("[WA-SEND] Faltan datos para enviar: phone_id=%s token_ok=%s to=%s text_ok=%s", bool(phone_number_id), bool(wa_token), bool(to_number), bool(text))
         return False
@@ -1100,6 +1269,8 @@ def _send_wa_text(phone_number_id: str, wa_token: str, to_number: str, text: str
             return True
     except urllib.error.HTTPError as exc:
         err_body = exc.read().decode("utf-8", errors="replace")
+        if tenant_slug:
+            _CLOUD_LAST_WA_ERROR[tenant_slug] = f"HTTP {exc.code}: {err_body[:260]}"
         logger.error("[WA-SEND] HTTP %s enviando a %s: %s", exc.code, to_number, err_body)
         return False
     except Exception as exc:
@@ -1238,6 +1409,26 @@ def _set_tg_webhook(tg_token: str, slug: str) -> bool:
         return False
 
 
+_CLOUD_LAST_VOICE: Dict[str, bool] = {}
+_CLOUD_LAST_WA_ERROR: Dict[str, str] = {}
+
+
+def _should_send_cloud_voice(conv_key: str, inbound_text: str, clean_reply: str, inbound_was_audio: bool) -> bool:
+    """Alternancia humana real para Telegram y WhatsApp: evita bombardear con 100% audios."""
+    if inbound_was_audio:
+        return True
+    if re.search(r"\b(audio|nota de voz|hablame|háblame|mandame.*voz|mándame.*voz|escucharte|por voz)\b", inbound_text or "", flags=re.I):
+        return True
+    # Si hay cuentas, numeros largos, URLs o listas -> texto limpio
+    if re.search(r"(https?://|\d{7,}|\n\s*[-•*]\s+|nequi|bancolombia|ahorros|cuenta)", clean_reply or "", flags=re.I):
+        return False
+    # Nunca enviar 2 notas de voz seguidas cuando el cliente escribe texto
+    if _CLOUD_LAST_VOICE.get(conv_key, False):
+        return False
+    # En texto normal, enviar nota de voz calida en ~35% de los turnos (saludos, empujes o cierres cortos)
+    return len(clean_reply or "") <= 280 and (hash(f"{conv_key}:{len(clean_reply)}") % 3 == 0)
+
+
 def _process_wa_events(tenant_slug: str, payload: Dict[str, Any]) -> None:
     try:
         with get_db() as conn:
@@ -1324,12 +1515,15 @@ def _process_wa_events(tenant_slug: str, payload: Dict[str, Any]) -> None:
                 )
                 if handled:
                     clean_reply, raw_reply, voice_id = handled
-                    ogg_bytes, out_dur = _synthesize_reply_ogg_bytes(raw_reply, voice_id, tenant_slug)
-                    if ogg_bytes:
-                        _hold_wa_recording_pace(phone_id, wa_token, sender, msg_id, out_dur)
-                        if _send_wa_voice(phone_id, wa_token, sender, ogg_bytes):
-                            continue
-                    _send_wa_text(phone_id, wa_token, sender, clean_reply)
+                    if _should_send_cloud_voice(f"wa:{tenant_slug}:{sender}", text_body, clean_reply, bool(audio_b64)):
+                        ogg_bytes, out_dur = _synthesize_reply_ogg_bytes(raw_reply, voice_id, tenant_slug)
+                        if ogg_bytes:
+                            _hold_wa_recording_pace(phone_id, wa_token, sender, msg_id, min(out_dur, 6.0))
+                            if _send_wa_voice(phone_id, wa_token, sender, ogg_bytes):
+                                _CLOUD_LAST_VOICE[f"wa:{tenant_slug}:{sender}"] = True
+                                continue
+                    _CLOUD_LAST_VOICE[f"wa:{tenant_slug}:{sender}"] = False
+                    _send_wa_text(phone_id, wa_token, sender, clean_reply, tenant_slug=tenant_slug)
 
 
 def _process_tg_update(tenant_slug: str, payload: Dict[str, Any]) -> None:
@@ -1396,11 +1590,15 @@ def _process_tg_update(tenant_slug: str, payload: Dict[str, Any]) -> None:
     )
     if handled:
         clean_reply, raw_reply, voice_id = handled
-        ogg_bytes, out_dur = _synthesize_reply_ogg_bytes(raw_reply, voice_id, tenant_slug)
-        if ogg_bytes:
-            _hold_tg_recording_pace(tg_token, chat_id, out_dur)
-            if _send_tg_voice(tg_token, chat_id, ogg_bytes, out_dur):
-                return
+        if _should_send_cloud_voice(f"tg:{tenant_slug}:{chat_id}", text_body, clean_reply, bool(audio_b64)):
+            ogg_bytes, out_dur = _synthesize_reply_ogg_bytes(raw_reply, voice_id, tenant_slug)
+            if ogg_bytes:
+                _hold_tg_recording_pace(tg_token, chat_id, min(out_dur, 7.0))
+                if _send_tg_voice(tg_token, chat_id, ogg_bytes, out_dur):
+                    _CLOUD_LAST_VOICE[f"tg:{tenant_slug}:{chat_id}"] = True
+                    return
+        _CLOUD_LAST_VOICE[f"tg:{tenant_slug}:{chat_id}"] = False
+        _send_tg_chat_action(tg_token, chat_id, "typing")
         _send_tg_text(tg_token, chat_id, clean_reply)
 
 
@@ -1437,6 +1635,139 @@ class RenewRequest(BaseModel):
     slug: str
     add_days: int = 365
     active: bool = True
+
+
+class BrainResearchCloudRequest(BaseModel):
+    business_name: str
+    rubro: str
+    ciudad_pais: str = "Colombia (COP)"
+    extra_notes: str = ""
+    use_web: bool = True
+
+
+
+
+@app.post("/api/brain/research/{slug}")
+def cloud_research_rubro(slug: str, req: BrainResearchCloudRequest, x_admin_secret: Optional[str] = Header(default=None)):
+    """Modulo 1 en la nube: investiga el rubro en internet, redacta el System Prompt Maestro con Gemini y lo guarda en Supabase."""
+    _verify_admin_secret(x_admin_secret)
+    clean_slug = re.sub(r"[^a-z0-9_-]", "", slug.lower().strip())
+    if not clean_slug:
+        raise HTTPException(status_code=400, detail="slug inválido")
+
+    web_data = buscar_contexto_web_rubro(req.rubro, pais=req.ciudad_pais) if (req.use_web and CLOUD_BRAIN_OK and buscar_contexto_web_rubro) else {"sources_used": [], "total_hits": 0, "findings": {}}
+    lines = []
+    for bk, hits in (web_data.get("findings") or {}).items():
+        for h in hits[:3]:
+            lines.append(f"- [{bk}] {h.get('title', '')}: {h.get('snippet', '')}")
+    research_blob = "\n".join(lines)[:3800] or "Usa tu conocimiento experto del sector en Colombia."
+
+    api_key = _env("GEMINI_API_KEY")
+    generated_prompt = ""
+    if api_key:
+        model = _env("GEMINI_MODEL", "gemini-2.5-flash")
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+        meta_prompt = (
+            f"Redacta un System Prompt Maestro operativo (máximo 1500 caracteres, en español, segunda persona 'Eres...') "
+            f"para un asesor estrella de ventas y servicio al cliente con 20 años de experiencia en '{req.rubro}' "
+            f"trabajando para '{req.business_name}' ({req.ciudad_pais}). "
+            f"Incluye jerga técnica real del sector, manejo de dolores urgentes, garantías, servicio al cliente, "
+            f"neuroventas (Ley del Esquimal, aversión a la pérdida, anclaje) y estricto respeto al inventario real en COP.\n"
+            f"NOTAS DEL DUEÑO: {req.extra_notes or 'Estándar comercial transparente en COP.'}\n"
+            f"CONTEXTO INVESTIGADO:\n{research_blob}"
+        )
+        payload = {
+            "contents": [{"role": "user", "parts": [{"text": meta_prompt}]}],
+            "generationConfig": {"temperature": 0.5, "maxOutputTokens": 650},
+        }
+        try:
+            r_http = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), method="POST", headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(r_http, timeout=25) as resp:
+                j = json.loads(resp.read().decode("utf-8", errors="replace"))
+            parts = j.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+            generated_prompt = "".join(p.get("text", "") for p in parts).strip()
+        except Exception as exc:
+            logger.warning("[CLOUD-BRAIN] Fallback manual por error Gemini: %s", exc)
+
+    if not generated_prompt:
+        generated_prompt = (
+            f"Eres el especialista comercial y de servicio al cliente con 20 años de experiencia en {req.rubro} "
+            f"para {req.business_name} ({req.ciudad_pais}). Aplicas la Ley del Esquimal (diagnosticas el dolor real antes de hablar de precio), "
+            f"hablas con jerga auténtica del sector, proteges la confianza del cliente con transparencia y respetas estrictamente el inventario en COP. "
+            + (f"Políticas: {req.extra_notes}" if req.extra_notes else "")
+        )
+
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE tenants SET business_name = %s, system_prompt = %s, updated_at = NOW()
+                WHERE slug = %s RETURNING slug, business_name
+                """,
+                (req.business_name.strip(), generated_prompt, clean_slug),
+            )
+            updated = cur.fetchone()
+            if not updated:
+                raise HTTPException(status_code=404, detail=f"Tenant '{clean_slug}' no existe; créalo primero en /api/setup.")
+
+    return {
+        "ok": True,
+        "slug": clean_slug,
+        "business_name": updated["business_name"],
+        "rubro": req.rubro,
+        "web_sources": web_data.get("sources_used", []),
+        "web_hits": web_data.get("total_hits", 0),
+        "system_prompt": generated_prompt,
+    }
+
+
+@app.get("/api/wa/diagnose/{slug}")
+def diagnose_whatsapp(slug: str, x_admin_secret: Optional[str] = Header(default=None)):
+    _verify_admin_secret(x_admin_secret)
+    slug = slug.lower().strip()
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT wa_phone_id, wa_token_enc, wa_verify_token FROM tenants WHERE slug = %s", (slug,))
+            row = cur.fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Tenant no encontrado.")
+    phone_id = str(row.get("wa_phone_id") or "").strip()
+    wa_token = decrypt_secret(row.get("wa_token_enc", ""))
+    verify_tok = str(row.get("wa_verify_token") or "")
+    api_ver = _env("WHATSAPP_API_VERSION", "v21.0")
+    out: Dict[str, Any] = {
+        "ok": False,
+        "slug": slug,
+        "has_phone_id": bool(phone_id),
+        "has_wa_token": bool(wa_token),
+        "webhook_url": f"{_public_base_url()}/webhook/wa/{slug}",
+        "verify_token_configured": bool(verify_tok),
+        "last_runtime_error": _CLOUD_LAST_WA_ERROR.get(slug, ""),
+    }
+    if not phone_id or not wa_token:
+        out["diagnostico"] = "Falta wa_phone_id o wa_token permanente en /api/setup."
+        return out
+    try:
+        url = f"https://graph.facebook.com/{api_ver}/{phone_id}?fields=display_phone_number,verified_name,quality_rating"
+        req = urllib.request.Request(url=url, headers={"Authorization": f"Bearer {wa_token}"}, method="GET")
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            info = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        out["ok"] = True
+        out["meta_phone"] = info
+        out["diagnostico"] = "Token y Phone Number ID válidos en Meta Graph API."
+    except urllib.error.HTTPError as he:
+        body = he.read().decode("utf-8", errors="ignore")
+        out["http_status"] = he.code
+        out["meta_error_raw"] = body[:400]
+        if '"code":190' in body or "expired" in body.lower():
+            out["diagnostico"] = "TOKEN EXPIRADO (Error 190): estabas usando un token temporal de 24h de Meta. Genera un Permanent System User Token en Meta Business Manager y guárdalo en /api/setup."
+        elif '"code":100' in body:
+            out["diagnostico"] = "PHONE_NUMBER_ID INVÁLIDO (Error 100): revisa el ID del número en WhatsApp -> Configuración de API."
+        else:
+            out["diagnostico"] = f"Meta rechazó la credencial (HTTP {he.code})."
+    except Exception as exc:
+        out["diagnostico"] = f"Error de red consultando Meta Graph API: {exc}"
+    return out
 
 
 @app.get("/")
