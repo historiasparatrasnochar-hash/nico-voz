@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-NICO-CORE v3.0.0 // Motor Multi-Cliente 24/7 con Gemini TTS Actoral + Fallback Edge-TTS
-(Supabase PostgreSQL + WhatsApp + Telegram + Gemini TTS Dirigido + Edge-TTS Respaldo + Candado de Género + Licencias)
+NICO-CORE v3.0.1 // Motor Multi-Cliente 24/7 con Gemini TTS Actoral + EQ Diferenciada Nicole/Nico
+(Supabase PostgreSQL + WhatsApp + Telegram + Gemini TTS Dirigido Leda/Algieba + Edge-TTS Respaldo + Licencias)
 Render + Docker + FastAPI + Gemini TTS + Edge-TTS + FFmpeg + Psycopg3 + AES-256-GCM
 """
 
@@ -46,9 +46,9 @@ except Exception:
     buscar_contexto_web_rubro = calcular_argumento_valor = consultar_inventario_inteligente = perfilar_cliente = None  # type: ignore
     CLOUD_BRAIN_OK = False
 
-SERVICE_VERSION = "3.0.0"
+SERVICE_VERSION = "3.0.1"
 SERVICE_NAME = "nico-core"
-app = FastAPI(title="NICO-CORE v3.0.0", version=SERVICE_VERSION)
+app = FastAPI(title="NICO-CORE v3.0.1", version=SERVICE_VERSION)
 
 logger = logging.getLogger("nico_core")
 if not logger.handlers:
@@ -313,7 +313,7 @@ CATALOGO_VOCES: Dict[str, List[str]] = {
 
 GEMINI_VOICES: Dict[str, List[str]] = {
     "female": ["Leda", "Aoede", "Zephyr", "Kore", "Callirrhoe", "Autonoe"],
-    "male": ["Puck", "Charon", "Fenrir", "Orus", "Achird", "Algieba"],
+    "male": ["Algieba", "Puck", "Orus", "Charon", "Fenrir", "Achird"],
 }
 GEMINI_VOICES_MAP = {
     v.lower(): v for grp in GEMINI_VOICES.values() for v in grp
@@ -334,49 +334,49 @@ EMOTION_PROFILES: Dict[str, Dict[str, Any]] = {
         "rate_delta": 6,
         "pitch_delta": 3,
         "eq_female": "highpass=f=85,equalizer=f=220:t=q:w=1.1:g=1.6,equalizer=f=3000:t=q:w=1.2:g=1.8,equalizer=f=4800:t=q:w=1.6:g=-1.8",
-        "eq_male": "highpass=f=70,equalizer=f=160:t=q:w=1.2:g=1.8,equalizer=f=2800:t=q:w=1.2:g=1.5,equalizer=f=4600:t=q:w=1.5:g=-1.8",
+        "eq_male": "highpass=f=60,equalizer=f=135:t=q:w=1.1:g=2.8,equalizer=f=2800:t=q:w=1.2:g=1.4,equalizer=f=4600:t=q:w=1.5:g=-1.8",
     },
     "sensual": {
         "rate_delta": -4,
         "pitch_delta": -3,
         "eq_female": "highpass=f=75,equalizer=f=185:t=q:w=1.0:g=3.1,equalizer=f=950:t=q:w=1.2:g=-0.8,equalizer=f=4700:t=q:w=1.8:g=-3.2,equalizer=f=9200:t=q:w=1.1:g=2.1",
-        "eq_male": "highpass=f=65,equalizer=f=135:t=q:w=1.1:g=3.0,equalizer=f=4400:t=q:w=1.6:g=-2.8,equalizer=f=8500:t=q:w=1.1:g=1.4",
+        "eq_male": "highpass=f=58,equalizer=f=125:t=q:w=1.1:g=3.2,equalizer=f=4400:t=q:w=1.6:g=-2.8,equalizer=f=8500:t=q:w=1.1:g=1.4",
     },
     "complice": {
         "rate_delta": 2,
         "pitch_delta": 0,
         "eq_female": "highpass=f=85,equalizer=f=200:t=q:w=1.1:g=2.4,equalizer=f=4600:t=q:w=1.6:g=-2.2,equalizer=f=8500:t=q:w=1.2:g=1.0",
-        "eq_male": "highpass=f=70,equalizer=f=150:t=q:w=1.2:g=2.5,equalizer=f=4500:t=q:w=1.5:g=-2.2",
+        "eq_male": "highpass=f=60,equalizer=f=135:t=q:w=1.1:g=2.8,equalizer=f=4500:t=q:w=1.5:g=-2.2",
     },
     "pensativo": {
         "rate_delta": -5,
         "pitch_delta": -2,
         "eq_female": "highpass=f=85,equalizer=f=210:t=q:w=1.1:g=1.8,equalizer=f=4200:t=q:w=1.5:g=-2.6",
-        "eq_male": "highpass=f=70,equalizer=f=145:t=q:w=1.2:g=2.0,equalizer=f=4000:t=q:w=1.5:g=-2.5",
+        "eq_male": "highpass=f=60,equalizer=f=135:t=q:w=1.1:g=2.5,equalizer=f=4000:t=q:w=1.5:g=-2.5",
     },
     "empatia": {
         "rate_delta": -6,
         "pitch_delta": -2,
         "eq_female": "highpass=f=85,equalizer=f=200:t=q:w=1.1:g=2.2,equalizer=f=4400:t=q:w=1.6:g=-2.8",
-        "eq_male": "highpass=f=70,equalizer=f=140:t=q:w=1.2:g=2.4,equalizer=f=4200:t=q:w=1.5:g=-2.6",
+        "eq_male": "highpass=f=60,equalizer=f=130:t=q:w=1.1:g=2.8,equalizer=f=4200:t=q:w=1.5:g=-2.6",
     },
     "cierre": {
         "rate_delta": 0,
         "pitch_delta": -1,
         "eq_female": "highpass=f=90,equalizer=f=210:t=q:w=1.1:g=1.6,equalizer=f=2600:t=q:w=1.2:g=1.2,equalizer=f=4600:t=q:w=1.6:g=-2.0",
-        "eq_male": "highpass=f=75,equalizer=f=155:t=q:w=1.2:g=2.0,equalizer=f=2400:t=q:w=1.2:g=1.2,equalizer=f=4500:t=q:w=1.5:g=-2.0",
+        "eq_male": "highpass=f=62,equalizer=f=135:t=q:w=1.1:g=2.6,equalizer=f=2400:t=q:w=1.2:g=1.2,equalizer=f=4500:t=q:w=1.5:g=-2.0",
     },
     "alerta": {
         "rate_delta": 7,
         "pitch_delta": 2,
         "eq_female": "highpass=f=85,equalizer=f=220:t=q:w=1.1:g=1.6,equalizer=f=3000:t=q:w=1.2:g=1.8,equalizer=f=4800:t=q:w=1.6:g=-1.8",
-        "eq_male": "highpass=f=70,equalizer=f=160:t=q:w=1.2:g=1.8,equalizer=f=2800:t=q:w=1.2:g=1.5,equalizer=f=4600:t=q:w=1.5:g=-1.8",
+        "eq_male": "highpass=f=65,equalizer=f=145:t=q:w=1.2:g=2.2,equalizer=f=2800:t=q:w=1.2:g=1.5,equalizer=f=4600:t=q:w=1.5:g=-1.8",
     },
     "neutral": {
         "rate_delta": 1,
         "pitch_delta": 0,
         "eq_female": "highpass=f=85,equalizer=f=210:t=q:w=1.1:g=2.0,equalizer=f=4600:t=q:w=1.6:g=-2.2,equalizer=f=8500:t=q:w=1.2:g=1.2",
-        "eq_male": "highpass=f=70,equalizer=f=150:t=q:w=1.2:g=2.2,equalizer=f=4500:t=q:w=1.5:g=-2.2",
+        "eq_male": "highpass=f=60,equalizer=f=135:t=q:w=1.1:g=2.6,equalizer=f=4500:t=q:w=1.5:g=-2.2",
     },
 }
 
@@ -470,7 +470,7 @@ def _normalize_voice_id(voice: str, gender_hint: Optional[str] = None) -> Tuple[
             return "es-CO-GonzaloNeural", False
         if g_low in ("female", "mujer", "f"):
             return "es-CO-SalomeNeural", True
-    if any(k in low for k in ("gonzalo", "alonso", "jorge", "alvaro", "tomas", "lorenzo", "male", "nico_m", "puck", "charon", "fenrir", "orus")):
+    if any(k in low for k in ("gonzalo", "alonso", "jorge", "alvaro", "tomas", "lorenzo", "male", "nico_m", "algieba", "puck", "charon", "fenrir", "orus")):
         return "es-CO-GonzaloNeural", False
     return "es-CO-SalomeNeural", True
 
@@ -482,8 +482,8 @@ def _resolve_gemini_voice(requested: Optional[str], is_female: bool) -> str:
     if is_female:
         env_v = _env("GEMINI_VOICE_FEMALE", "Leda").lower()
         return GEMINI_VOICES_MAP.get(env_v, "Leda")
-    env_v = _env("GEMINI_VOICE_MALE", "Puck").lower()
-    return GEMINI_VOICES_MAP.get(env_v, "Puck")
+    env_v = _env("GEMINI_VOICE_MALE", "Algieba").lower()
+    return GEMINI_VOICES_MAP.get(env_v, "Algieba")
 
 
 def _default_gemini_style_prompt(is_female: bool, voice_mode: str) -> str:
@@ -491,27 +491,32 @@ def _default_gemini_style_prompt(is_female: bool, voice_mode: str) -> str:
     if not is_female:
         if mode in ("coqueta", "coqueto", "encantador", "sensual"):
             return (
-                "Actua como un hombre paisa joven de Medellin (clase media moderna, galan relajado con clase, "
-                "calido, divertido y respetuoso). Tono seguro, sonriente y cercano, cero cursi ni exagerado. "
-                "Di exactamente solo este texto:"
+                "Actua como un hombre paisa joven de Medellin (clase media moderna, atractivo, carismatico, "
+                "galan relajado con clase, cero cursi ni exagerado). Empieza jovial, fresco y con una sonrisa "
+                "natural en la primera frase; luego haz una pausa breve con una respiracion suave y baja un "
+                "poco la velocidad y el tono de voz en la ultima frase para sonar mas cercano, calido, "
+                "sereno y complice, como hablando cerquita en una nota de voz real. Di exactamente solo este texto:"
             )
         if mode in ("culebrera", "culebrero", "complice"):
             return (
-                "Actua como un hombre paisa joven de Medellin, carismatico, agil y con humor fino de excelente "
-                "vendedor. Tono seguro, alegre y descomplicado, cero call center. Di exactamente solo este texto:"
+                "Actua como un hombre paisa joven de Medellin, carismatico, agil, seguro y con humor fino "
+                "de excelente vendedor. Empieza alegre y descomplicado, haz una micro pausa natural antes "
+                "del remate y baja ligeramente el tono con seguridad tranquila y calida. Di exactamente solo este texto:"
             )
         if mode == "cierre":
             return (
-                "Actua como un hombre paisa joven de Medellin, firme, calido y claro, transmitiendo confianza "
-                "y buena energia tranquila para cerrar el acuerdo. Di exactamente solo este texto:"
+                "Actua como un hombre paisa joven de Medellin, voz calida, firme y serena, transmitiendo "
+                "confianza tranquila y cercania sin afan para concretar el acuerdo. Di exactamente solo este texto:"
             )
         return (
-            "Actua como un hombre paisa joven de Medellin (clase media moderna, carismatico, alegre, "
-            "seguro y relajado, cero acartonado). Voz calida y cercana de buena vibra desde la primera silaba. "
-            "Di exactamente solo este texto:"
+            "Actua como un hombre paisa joven de Medellin (clase media moderna, atractivo, carismatico, "
+            "seguro y con clase, cero exagerado ni caricatura). Empieza jovial, fresco y con una sonrisa "
+            "natural en la primera frase; luego haz una pausa breve con una respiracion suave y baja un "
+            "poco la velocidad y el tono de voz en la ultima frase para sonar mas cercano, calido, "
+            "sereno y complice, como hablando cerquita en una nota de voz real. Di exactamente solo este texto:"
         )
 
-    # Nicole (femenina)
+    # Nicole (femenina — calibracion aprobada con Leda)
     if mode in ("consentida", "mimos", "sensual"):
         return (
             "Actua como una mujer paisa joven de Medellin, cercana, coqueta con clase y divertida. "
@@ -557,19 +562,32 @@ def _parse_pcm_rate(mime_type: str) -> int:
     return int(m.group(1)) if m else 24000
 
 
-def _master_gemini_bytes_to_ogg(audio_bytes: bytes, mime: str, out_ogg: str) -> bool:
+def _master_gemini_bytes_to_ogg(audio_bytes: bytes, mime: str, out_ogg: str, is_female: bool = True) -> bool:
     """
-    Convierte PCM/WAV/MP3 de Gemini TTS a .ogg Opus VoIP con:
-      - 150ms de silencio inicial (Telegram/Opus nunca muerde la primera silaba)
-      - EQ calida de cercania + compresor suave (identica a la audicion aprobada)
+    Convierte PCM/WAV/MP3 de Gemini TTS a .ogg Opus VoIP con EQ diferenciada por genero:
+      - Nicole (female / Leda): cadena aprobada sin tocar.
+      - Nico (male / Algieba): EQ de pecho con un toque sutil extra de grave (105 Hz +1.6 dB)
+        y limpieza de nasalidad en 340 Hz para mantener diccion nitida y cercana.
     """
     mime_l = (mime or "").lower()
-    af_master = (
-        "highpass=f=85,"
-        "equalizer=f=210:t=q:w=1.2:g=1.4,"
-        "acompressor=threshold=0.14:ratio=2.0:attack=15:release=140:makeup=1.15,"
-        "alimiter=limit=0.95"
-    )
+    if is_female:
+        af_master = (
+            "highpass=f=85,"
+            "equalizer=f=210:t=q:w=1.2:g=1.4,"
+            "acompressor=threshold=0.14:ratio=2.0:attack=15:release=140:makeup=1.15,"
+            "alimiter=limit=0.95"
+        )
+    else:
+        af_master = (
+            "highpass=f=58,"
+            "equalizer=f=105:t=q:w=1.0:g=1.6,"
+            "equalizer=f=135:t=q:w=1.1:g=3.0,"
+            "equalizer=f=340:t=q:w=1.3:g=-1.3,"
+            "equalizer=f=2800:t=q:w=1.3:g=1.2,"
+            "acompressor=threshold=0.14:ratio=2.1:attack=15:release=140:makeup=1.15,"
+            "alimiter=limit=0.95"
+        )
+
     tmp_in = ""
     try:
         if "pcm" in mime_l or "l16" in mime_l:
@@ -615,6 +633,7 @@ def _synth_gemini_tts_opus_sync(
     gemini_voice: str,
     style_prompt: str,
     out_ogg: str,
+    is_female: bool = True,
 ) -> Tuple[bool, str]:
     """Llama a Gemini TTS nativo (usando GEMINI_API_KEY de Render) y exporta a OGG Opus."""
     global _GEMINI_TTS_COOLDOWN_UNTIL
@@ -671,8 +690,11 @@ def _synth_gemini_tts_opus_sync(
                 if inline and inline.get("data"):
                     raw_audio = base64.b64decode(inline["data"])
                     mime = inline.get("mimeType") or inline.get("mime_type") or "audio/L16;codec=pcm;rate=24000"
-                    if _master_gemini_bytes_to_ogg(raw_audio, mime, out_ogg):
-                        logger.info("[GEMINI-TTS] OK model=%s voice=%s bytes=%d", model, gemini_voice, len(raw_audio))
+                    if _master_gemini_bytes_to_ogg(raw_audio, mime, out_ogg, is_female=is_female):
+                        logger.info(
+                            "[GEMINI-TTS] OK model=%s voice=%s gender=%s bytes=%d",
+                            model, gemini_voice, "F" if is_female else "M", len(raw_audio),
+                        )
                         return True, model
             hit_429_all = False
         except urllib.error.HTTPError as he:
@@ -969,7 +991,6 @@ def _split_cloud_phrases(cleaned: str, max_phrases: int = 4) -> List[str]:
 
 
 def _phrase_prosody_cloud(seg: str, base_emo: str, saved_prof: Dict[str, Any]) -> Tuple[str, str, str, int]:
-    """Calcula emocion, tonalidad (ALTOS/MEDIOS/BAJOS), tempo y pausa humana (ms) por frase."""
     low = seg.lower()
     emo = base_emo
     if any(w in low for w in ("mi amor", "suave", "despacio", "escúchame", "escuchame", "contigo", "encanto")):
@@ -1023,7 +1044,6 @@ async def _synth_multi_phrase_ogg_async(
     cue_asset: Optional[str],
     out_ogg: str,
 ) -> bool:
-    """Sintetiza cada frase con Edge-TTS (respaldo) y las une con pausas humanas en FFmpeg."""
     if len(phrases) <= 1:
         emo, r_str, p_str, _ = _phrase_prosody_cloud(phrases[0], base_emo, saved_prof)
         ok, _ = await _synth_single_pass_opus_async(
@@ -1112,7 +1132,7 @@ def _synthesize_reply_ogg_bytes(raw_reply: str, voice_id: str, tenant_slug: str)
         if _env("GEMINI_API_KEY") and _env("TTS_DEFAULT_ENGINE", "gemini_hybrid").lower() != "edge":
             g_voice = _resolve_gemini_voice(None, is_female)
             style_p = _default_gemini_style_prompt(is_female, emotion)
-            ok_g, _ = _synth_gemini_tts_opus_sync(cleaned, g_voice, style_p, final_ogg)
+            ok_g, _ = _synth_gemini_tts_opus_sync(cleaned, g_voice, style_p, final_ogg, is_female=is_female)
             if ok_g:
                 dur = _get_duration_seconds(final_ogg)
                 with open(final_ogg, "rb") as fh:
@@ -2072,6 +2092,10 @@ def health():
         "version": SERVICE_VERSION,
         "db": db_status,
         "tts": "gemini_hybrid" if _env("GEMINI_API_KEY") else "edge_only",
+        "voices": {
+            "female": _resolve_gemini_voice(None, True),
+            "male": _resolve_gemini_voice(None, False),
+        },
         "status": "online",
     }
 
@@ -2340,12 +2364,17 @@ async def synthesize_voice(req: TTSRequest, x_voice_secret: Optional[str] = Head
     os.close(fd_out)
 
     try:
-        # 1) Motor titular: Gemini TTS con direccion actoral dinamica
+        # 1) Motor titular: Gemini TTS con direccion actoral y EQ diferenciada Nicole/Nico
         if engine_req != "edge" and _env("GEMINI_API_KEY"):
             g_voice = _resolve_gemini_voice(req.gemini_voice, is_female)
-            style_prompt = (req.style_prompt or "").strip() or _default_gemini_style_prompt(is_female, voice_mode)
+            incoming_style = (req.style_prompt or "").strip()
+            if not is_female and (not incoming_style or "pausa" not in incoming_style.lower()):
+                style_prompt = _default_gemini_style_prompt(False, voice_mode)
+            else:
+                style_prompt = incoming_style or _default_gemini_style_prompt(is_female, voice_mode)
+
             ok_g, model_used = await asyncio.to_thread(
-                _synth_gemini_tts_opus_sync, cleaned, g_voice, style_prompt, final_ogg
+                _synth_gemini_tts_opus_sync, cleaned, g_voice, style_prompt, final_ogg, is_female
             )
             if ok_g:
                 duration = await asyncio.to_thread(_get_duration_seconds, final_ogg)
@@ -2485,4 +2514,4 @@ if __name__ == "__main__":
     import uvicorn
     uvicorn.run("app:app", host="0.0.0.0", port=int(os.environ.get("PORT", "8000")))
 
-# === FIN app.py (NICO-CORE v3.0.0) ===
+# === FIN app.py (NICO-CORE v3.0.1) ===
