@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-NICO-CORE v2.3.0 // Motor Multi-Cliente 24/7 con Prosodia Emocional Persistente
-(Supabase PostgreSQL + WhatsApp + Telegram + Voz Emocional Single-Pass + Candado de Género Nicole/NICO + Licencias)
-Render + Docker + FastAPI + Edge-TTS + FFmpeg + Psycopg3 + AES-256-GCM
+NICO-CORE v3.0.0 // Motor Multi-Cliente 24/7 con Gemini TTS Actoral + Fallback Edge-TTS
+(Supabase PostgreSQL + WhatsApp + Telegram + Gemini TTS Dirigido + Edge-TTS Respaldo + Candado de Género + Licencias)
+Render + Docker + FastAPI + Gemini TTS + Edge-TTS + FFmpeg + Psycopg3 + AES-256-GCM
 """
 
 import asyncio
@@ -46,9 +46,9 @@ except Exception:
     buscar_contexto_web_rubro = calcular_argumento_valor = consultar_inventario_inteligente = perfilar_cliente = None  # type: ignore
     CLOUD_BRAIN_OK = False
 
-SERVICE_VERSION = "2.9.0"
+SERVICE_VERSION = "3.0.0"
 SERVICE_NAME = "nico-core"
-app = FastAPI(title="NICO-CORE v2.4.0", version=SERVICE_VERSION)
+app = FastAPI(title="NICO-CORE v3.0.0", version=SERVICE_VERSION)
 
 logger = logging.getLogger("nico_core")
 if not logger.handlers:
@@ -60,6 +60,9 @@ BREATH_ASSET_PATH = os.path.join(BASE_DIR, "respiro_suave.ogg")
 
 _WA_DEDUP_LOCK = threading.Lock()
 _WA_SEEN_IDS: "OrderedDict[str, float]" = OrderedDict()
+
+_GEMINI_TTS_LOCK = threading.Lock()
+_GEMINI_TTS_COOLDOWN_UNTIL = 0.0
 
 # ==============================================================================
 # CONFIGURACION Y ENTORNO
@@ -286,7 +289,7 @@ def evaluate_license(tenant: Dict[str, Any]) -> Dict[str, Any]:
 
 
 # ==============================================================================
-# MOTOR DE VOZ EMOCIONAL SINGLE-PASS + PROSODIA HUMANA + CANDADO DE GENERO
+# MOTOR DE VOZ HÍBRIDO: GEMINI TTS ACTORAL + FALLBACK AUTOMÁTICO EDGE-TTS
 # ==============================================================================
 
 CATALOGO_VOCES: Dict[str, List[str]] = {
@@ -307,6 +310,18 @@ CATALOGO_VOCES: Dict[str, List[str]] = {
         "es-CL-LorenzoNeural",
     ],
 }
+
+GEMINI_VOICES: Dict[str, List[str]] = {
+    "female": ["Leda", "Aoede", "Zephyr", "Kore", "Callirrhoe", "Autonoe"],
+    "male": ["Puck", "Charon", "Fenrir", "Orus", "Achird", "Algieba"],
+}
+GEMINI_VOICES_MAP = {
+    v.lower(): v for grp in GEMINI_VOICES.values() for v in grp
+}
+GEMINI_TTS_DEFAULT_MODELS = [
+    "gemini-2.5-flash-preview-tts",
+    "gemini-2.5-pro-preview-tts",
+]
 
 ALL_VOICES = set(CATALOGO_VOCES["female"]) | set(CATALOGO_VOCES["male"])
 FALLBACK_VOICE = {
@@ -378,13 +393,22 @@ _CLOSE_MARKERS = (
 
 
 class TTSRequest(BaseModel):
-    text: str
+    text: Optional[str] = None
+    texto: Optional[str] = None
     voice: str = "es-CO-SalomeNeural"
-    rate: str = "+3%"
+    voice_name: Optional[str] = None
+    fallback_voice: Optional[str] = None
+    gender: Optional[str] = None
+    engine: Optional[str] = None
+    gemini_voice: Optional[str] = None
+    voice_mode: Optional[str] = None
+    style_prompt: Optional[str] = None
+    rate: str = "+4%"
     pitch: str = "+0Hz"
     emotion: Optional[str] = None
     cue: Optional[str] = None
     mode: Optional[str] = None
+    format: Optional[str] = "ogg"
     secret: Optional[str] = None
     tenant_slug: Optional[str] = None
 
@@ -404,11 +428,24 @@ def _cop_to_spoken(match: re.Match) -> str:
     val = int(raw_num)
     if val >= 1_000_000:
         m = val // 1_000_000
-        rem = (val % 1_000_000) // 1000
+        resto = val % 1_000_000
+        miles = resto // 1000
+        unidades = resto % 1000
         m_txt = "un millón" if m == 1 else f"{m} millones"
-        return f"{m_txt} {rem} mil pesos" if rem > 0 else f"{m_txt} de pesos"
-    if val >= 1000 and val % 1000 == 0:
-        return f"{val // 1000} mil pesos"
+        if miles > 0 and unidades > 0:
+            return f"{m_txt} {miles} mil {unidades} pesos"
+        if miles > 0:
+            return f"{m_txt} {miles} mil pesos"
+        if unidades > 0:
+            return f"{m_txt} {unidades} pesos"
+        return f"{m_txt} de pesos"
+    if val >= 1000:
+        miles = val // 1000
+        unidades = val % 1000
+        pref = "mil" if miles == 1 else f"{miles} mil"
+        if unidades > 0:
+            return f"{pref} {unidades} pesos"
+        return f"{pref} pesos"
     return f"{val} pesos"
 
 
@@ -422,14 +459,240 @@ def _parse_pitch_num(p: str, default_val: int = 0) -> int:
     return max(-8, min(8, int(m.group(1)))) if m else default_val
 
 
-def _normalize_voice_id(voice: str) -> Tuple[str, bool]:
+def _normalize_voice_id(voice: str, gender_hint: Optional[str] = None) -> Tuple[str, bool]:
     v = str(voice or "").strip()
     if v in ALL_VOICES:
         return v, (v in CATALOGO_VOCES["female"])
     low = v.lower()
-    if any(k in low for k in ("gonzalo", "alonso", "jorge", "alvaro", "tomas", "lorenzo", "male", "nico_m")):
+    if gender_hint:
+        g_low = gender_hint.strip().lower()
+        if g_low in ("male", "hombre", "m"):
+            return "es-CO-GonzaloNeural", False
+        if g_low in ("female", "mujer", "f"):
+            return "es-CO-SalomeNeural", True
+    if any(k in low for k in ("gonzalo", "alonso", "jorge", "alvaro", "tomas", "lorenzo", "male", "nico_m", "puck", "charon", "fenrir", "orus")):
         return "es-CO-GonzaloNeural", False
     return "es-CO-SalomeNeural", True
+
+
+def _resolve_gemini_voice(requested: Optional[str], is_female: bool) -> str:
+    req_clean = str(requested or "").strip().lower()
+    if req_clean in GEMINI_VOICES_MAP:
+        return GEMINI_VOICES_MAP[req_clean]
+    if is_female:
+        env_v = _env("GEMINI_VOICE_FEMALE", "Leda").lower()
+        return GEMINI_VOICES_MAP.get(env_v, "Leda")
+    env_v = _env("GEMINI_VOICE_MALE", "Puck").lower()
+    return GEMINI_VOICES_MAP.get(env_v, "Puck")
+
+
+def _default_gemini_style_prompt(is_female: bool, voice_mode: str) -> str:
+    mode = str(voice_mode or "alegre").strip().lower()
+    if not is_female:
+        if mode in ("coqueta", "coqueto", "encantador", "sensual"):
+            return (
+                "Actua como un hombre paisa joven de Medellin (clase media moderna, galan relajado con clase, "
+                "calido, divertido y respetuoso). Tono seguro, sonriente y cercano, cero cursi ni exagerado. "
+                "Di exactamente solo este texto:"
+            )
+        if mode in ("culebrera", "culebrero", "complice"):
+            return (
+                "Actua como un hombre paisa joven de Medellin, carismatico, agil y con humor fino de excelente "
+                "vendedor. Tono seguro, alegre y descomplicado, cero call center. Di exactamente solo este texto:"
+            )
+        if mode == "cierre":
+            return (
+                "Actua como un hombre paisa joven de Medellin, firme, calido y claro, transmitiendo confianza "
+                "y buena energia tranquila para cerrar el acuerdo. Di exactamente solo este texto:"
+            )
+        return (
+            "Actua como un hombre paisa joven de Medellin (clase media moderna, carismatico, alegre, "
+            "seguro y relajado, cero acartonado). Voz calida y cercana de buena vibra desde la primera silaba. "
+            "Di exactamente solo este texto:"
+        )
+
+    # Nicole (femenina)
+    if mode in ("consentida", "mimos", "sensual"):
+        return (
+            "Actua como una mujer paisa joven de Medellin, cercana, coqueta con clase y divertida. "
+            "Empieza alegre y con chispa; haz una pausa breve con una respiracion suave y natural, "
+            "y cambia la ultima frase a un tono consentido, dulce, mimado y jugueton, alargando suavemente "
+            "el final. Di exactamente solo este texto:"
+        )
+    if mode == "coqueta":
+        return (
+            "Actua como una mujer paisa joven de Medellin, cercana, segura, coqueta con clase y divertida. "
+            "Tono complice, picaro y sonriente, como nota de voz real a alguien que le cae super bien. "
+            "Di exactamente solo este texto:"
+        )
+    if mode in ("culebrera", "complice"):
+        return (
+            "Actua como una mujer paisa joven de Medellin, descomplicada, viva, encantadora y con picardia "
+            "fina de excelente vendedora. Tono alegre y complice, sonriendo mientras habla, cero call center. "
+            "Di exactamente solo este texto:"
+        )
+    if mode == "cierre":
+        return (
+            "Actua como una mujer paisa joven de Medellin, calida, segura y sonriente, con energia tranquila "
+            "y clara para concretar el pedido sin afan. Di exactamente solo este texto:"
+        )
+    return (
+        "Actua como una mujer paisa joven de Medellin (clase media moderna, natural, alegre, sonriente "
+        "y con mucha buena energia, cero exagerada ni caricatura). Que la alegria y la sonrisa se sientan "
+        "reales desde la primera silaba. Di exactamente solo este texto:"
+    )
+
+
+def _get_gemini_tts_models() -> List[str]:
+    raw = _env("GEMINI_TTS_MODELS")
+    if raw:
+        mods = [m.strip() for m in raw.split(",") if m.strip()]
+        if mods:
+            return mods
+    return list(GEMINI_TTS_DEFAULT_MODELS)
+
+
+def _parse_pcm_rate(mime_type: str) -> int:
+    m = re.search(r"rate=(\d+)", mime_type or "", flags=re.IGNORECASE)
+    return int(m.group(1)) if m else 24000
+
+
+def _master_gemini_bytes_to_ogg(audio_bytes: bytes, mime: str, out_ogg: str) -> bool:
+    """
+    Convierte PCM/WAV/MP3 de Gemini TTS a .ogg Opus VoIP con:
+      - 150ms de silencio inicial (Telegram/Opus nunca muerde la primera silaba)
+      - EQ calida de cercania + compresor suave (identica a la audicion aprobada)
+    """
+    mime_l = (mime or "").lower()
+    af_master = (
+        "highpass=f=85,"
+        "equalizer=f=210:t=q:w=1.2:g=1.4,"
+        "acompressor=threshold=0.14:ratio=2.0:attack=15:release=140:makeup=1.15,"
+        "alimiter=limit=0.95"
+    )
+    tmp_in = ""
+    try:
+        if "pcm" in mime_l or "l16" in mime_l:
+            rate = _parse_pcm_rate(mime)
+            lead_in = b"\x00\x00" * int(rate * 0.15)
+            tail_out = b"\x00\x00" * int(rate * 0.10)
+            fd, tmp_in = tempfile.mkstemp(prefix="nico_gtts_", suffix=".pcm")
+            os.close(fd)
+            with open(tmp_in, "wb") as fh:
+                fh.write(lead_in + audio_bytes + tail_out)
+            cmd = [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "s16le", "-ar", str(rate), "-ac", "1", "-i", tmp_in,
+                "-ar", "48000", "-ac", "1", "-af", af_master,
+                "-c:a", "libopus", "-b:a", "32k", "-vbr", "on", "-application", "voip",
+                out_ogg,
+            ]
+        else:
+            ext = ".wav" if "wav" in mime_l else (".mp3" if ("mpeg" in mime_l or "mp3" in mime_l) else ".ogg")
+            fd, tmp_in = tempfile.mkstemp(prefix="nico_gtts_", suffix=ext)
+            os.close(fd)
+            with open(tmp_in, "wb") as fh:
+                fh.write(audio_bytes)
+            cmd = [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-i", tmp_in,
+                "-ar", "48000", "-ac", "1", "-af", "adelay=150:all=1," + af_master,
+                "-c:a", "libopus", "-b:a", "32k", "-vbr", "on", "-application", "voip",
+                out_ogg,
+            ]
+
+        proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=22, check=False)
+        return proc.returncode == 0 and os.path.exists(out_ogg) and os.path.getsize(out_ogg) > 200
+    except Exception as exc:
+        logger.warning("[GEMINI-TTS] Error masterizando en FFmpeg: %s", exc)
+        return False
+    finally:
+        _safe_remove(tmp_in)
+
+
+def _synth_gemini_tts_opus_sync(
+    cleaned_text: str,
+    gemini_voice: str,
+    style_prompt: str,
+    out_ogg: str,
+) -> Tuple[bool, str]:
+    """Llama a Gemini TTS nativo (usando GEMINI_API_KEY de Render) y exporta a OGG Opus."""
+    global _GEMINI_TTS_COOLDOWN_UNTIL
+    api_key = _env("GEMINI_API_KEY")
+    if not api_key or not cleaned_text:
+        return False, ""
+
+    now = time.time()
+    with _GEMINI_TTS_LOCK:
+        if now < _GEMINI_TTS_COOLDOWN_UNTIL:
+            return False, "cooldown"
+
+    prompt_full = f'{style_prompt.strip()}\n\n"{cleaned_text}"'
+    payload = {
+        "contents": [{"parts": [{"text": prompt_full}]}],
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+            "speechConfig": {
+                "voiceConfig": {
+                    "prebuiltVoiceConfig": {
+                        "voiceName": gemini_voice,
+                    }
+                }
+            },
+        },
+    }
+    body_bytes = json.dumps(payload).encode("utf-8")
+    hit_429_all = True
+    models = _get_gemini_tts_models()
+
+    for model in models:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        req = urllib.request.Request(
+            url=url,
+            data=body_bytes,
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "x-goog-api-key": api_key,
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=28) as resp:
+                resp_json = json.loads(resp.read().decode("utf-8", errors="replace"))
+
+            cands = resp_json.get("candidates") or []
+            if not cands:
+                hit_429_all = False
+                continue
+
+            parts = ((cands[0].get("content") or {}).get("parts")) or []
+            for p in parts:
+                inline = p.get("inlineData") or p.get("inline_data")
+                if inline and inline.get("data"):
+                    raw_audio = base64.b64decode(inline["data"])
+                    mime = inline.get("mimeType") or inline.get("mime_type") or "audio/L16;codec=pcm;rate=24000"
+                    if _master_gemini_bytes_to_ogg(raw_audio, mime, out_ogg):
+                        logger.info("[GEMINI-TTS] OK model=%s voice=%s bytes=%d", model, gemini_voice, len(raw_audio))
+                        return True, model
+            hit_429_all = False
+        except urllib.error.HTTPError as he:
+            detail = he.read().decode("utf-8", errors="ignore")[:180]
+            logger.warning("[GEMINI-TTS] %s HTTP %s: %s", model, he.code, detail)
+            if he.code in (401, 403):
+                with _GEMINI_TTS_LOCK:
+                    _GEMINI_TTS_COOLDOWN_UNTIL = time.time() + 180.0
+                return False, f"http_{he.code}"
+            if he.code != 429:
+                hit_429_all = False
+        except Exception as exc:
+            logger.warning("[GEMINI-TTS] Error %s: %s", model, exc)
+            hit_429_all = False
+
+    if hit_429_all and models:
+        with _GEMINI_TTS_LOCK:
+            _GEMINI_TTS_COOLDOWN_UNTIL = time.time() + 45.0
+        logger.warning("[GEMINI-TTS] Cuota temporal 429; usando respaldo Edge-TTS durante 45s.")
+    return False, ""
 
 
 def _resolve_persona(voice_id: str, business_name: str) -> Dict[str, Any]:
@@ -559,7 +822,13 @@ def clean_voice_text(text: str) -> str:
     raw = re.sub(r"https?://\S+", " ", raw)
     raw = re.sub(r"[*_`~#<>|{}()]+", " ", raw)
     raw = re.sub(r"[\U00010000-\U0010ffff]", " ", raw)
-    raw = re.sub(r"\$\s*([\d.,]+)\s*(?:COP|cop)?\b", _cop_to_spoken, raw)
+    raw = re.sub(r"\b(?:ja){2,}j?\b", " ", raw, flags=re.I)
+    raw = re.sub(r"\b(?:je){2,}j?\b", " ", raw, flags=re.I)
+    raw = re.sub(r"\b(?:ji){2,}j?\b", " ", raw, flags=re.I)
+    raw = re.sub(r"\b(?:ha){2,}h?\b", " ", raw, flags=re.I)
+    raw = re.sub(r"\bxd+\b", " ", raw, flags=re.I)
+    raw = re.sub(r"\$\s*([\d.,]+)\s*(?:COP|cop|pesos)?\b", _cop_to_spoken, raw)
+    raw = re.sub(r"\b(\d{1,3}(?:[.,]\d{3})+|\d{4,9})\s*(?:COP|pesos)\b", _cop_to_spoken, raw, flags=re.I)
     raw = re.sub(r"(\d+)\s*%", r"\1 por ciento", raw)
     raw = re.sub(r"\b(\d+)\s*[-–]\s*(\d+)\b", r"\1 a \2", raw)
 
@@ -573,6 +842,8 @@ def clean_voice_text(text: str) -> str:
         (r"\bWA\b", "WhatsApp"),
         (r"\bPlaXebo39\b", "Placebo treinta y nueve"),
         (r"\bNICO\s*5000\b", "Nico cinco mil"),
+        (r"\bNicor\b", "Nícor"),
+        (r"\bKZ\b", "ka zeta"),
     ]
     for pat, rep in replacements:
         raw = re.sub(pat, rep, raw, flags=re.I)
@@ -580,7 +851,6 @@ def clean_voice_text(text: str) -> str:
     raw = re.sub(r"\s*[—–]\s*", " ", raw)
     raw = re.sub(r"(?m)^\s*[-•]\s+", "", raw)
     raw = re.sub(r"(?m)^\s*\d+\.\s+", "", raw)
-    raw = re.sub(r"\.{3,}", ".", raw)
     raw = re.sub(r",\s*,+", ",", raw)
     raw = re.sub(r"\s+([,.;:!?])", r"\1", raw)
     raw = re.sub(r"\s+", " ", raw).strip()
@@ -642,7 +912,7 @@ def _master_single_pass_opus(tmp_mp3: str, out_ogg: str, is_female: bool, emotio
     if cue_asset:
         filter_complex = (
             f"[0:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=mono,volume=0.35[c];"
-            f"[1:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=mono,{af}[v];"
+            f"[1:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=mono,adelay=120:all=1,{af}[v];"
             f"[c][v]concat=n=2:v=0:a=1[out]"
         )
         cmd = [
@@ -652,7 +922,7 @@ def _master_single_pass_opus(tmp_mp3: str, out_ogg: str, is_female: bool, emotio
         ]
     else:
         cmd = [
-            "ffmpeg", "-y", "-i", tmp_mp3, "-af", af,
+            "ffmpeg", "-y", "-i", tmp_mp3, "-af", f"adelay=140:all=1,{af}",
             "-c:a", "libopus", "-b:a", "48k", "-ar", "48000", "-ac", "1", out_ogg,
         ]
 
@@ -753,7 +1023,7 @@ async def _synth_multi_phrase_ogg_async(
     cue_asset: Optional[str],
     out_ogg: str,
 ) -> bool:
-    """Sintetiza cada frase con su propio tempo y tonalidad (altos/medios/bajos) y las une con pausas humanas en FFmpeg."""
+    """Sintetiza cada frase con Edge-TTS (respaldo) y las une con pausas humanas en FFmpeg."""
     if len(phrases) <= 1:
         emo, r_str, p_str, _ = _phrase_prosody_cloud(phrases[0], base_emo, saved_prof)
         ok, _ = await _synth_single_pass_opus_async(
@@ -802,8 +1072,9 @@ async def _synth_multi_phrase_ogg_async(
                 prof = EMOTION_PROFILES.get(emo, EMOTION_PROFILES["neutral"])
                 af = prof["eq_female"] if is_female else prof["eq_male"]
                 pad_s = round(p_ms / 1000.0, 3) if idx < len(tmp_files) - 1 else 0.08
+                delay_prefix = "adelay=120:all=1," if idx == 0 else ""
                 filter_parts.append(
-                    f"[{inputs_n}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=mono,{af},apad=pad_dur={pad_s}[v{idx}]"
+                    f"[{inputs_n}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=mono,{delay_prefix}{af},apad=pad_dur={pad_s}[v{idx}]"
                 )
                 concat_labels.append(f"[v{idx}]")
                 inputs_n += 1
@@ -832,12 +1103,23 @@ def _synthesize_reply_ogg_bytes(raw_reply: str, voice_id: str, tenant_slug: str)
 
     norm_voice, is_female = _normalize_voice_id(voice_id)
     cue_asset = _resolve_cue_asset(cue, is_female)
-    phrases = _split_cloud_phrases(cleaned, max_phrases=4)
 
     fd_out, final_ogg = tempfile.mkstemp(prefix="nico_voice_", suffix=".ogg")
     os.close(fd_out)
 
     try:
+        # 1) Motor titular: Gemini TTS actoral si hay GEMINI_API_KEY
+        if _env("GEMINI_API_KEY") and _env("TTS_DEFAULT_ENGINE", "gemini_hybrid").lower() != "edge":
+            g_voice = _resolve_gemini_voice(None, is_female)
+            style_p = _default_gemini_style_prompt(is_female, emotion)
+            ok_g, _ = _synth_gemini_tts_opus_sync(cleaned, g_voice, style_p, final_ogg)
+            if ok_g:
+                dur = _get_duration_seconds(final_ogg)
+                with open(final_ogg, "rb") as fh:
+                    return fh.read(), dur
+
+        # 2) Respaldo automatico: Edge-TTS multi-frase + FFmpeg
+        phrases = _split_cloud_phrases(cleaned, max_phrases=4)
         ok = asyncio.run(
             _synth_multi_phrase_ogg_async(
                 phrases=phrases,
@@ -855,7 +1137,7 @@ def _synthesize_reply_ogg_bytes(raw_reply: str, voice_id: str, tenant_slug: str)
         with open(final_ogg, "rb") as fh:
             return fh.read(), dur
     except Exception as exc:
-        logger.warning("[VOICE-NOTE] Error sintetizando audio multi-frase: %s", exc)
+        logger.warning("[VOICE-NOTE] Error sintetizando audio: %s", exc)
         return None, 0.0
     finally:
         _safe_remove(final_ogg)
@@ -969,18 +1251,27 @@ def _call_gemini(
     contents.append({"role": "user", "parts": user_parts or [{"text": "Hola"}]})
 
     model = _env("GEMINI_MODEL", "gemini-2.5-flash")
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     payload = {
         "system_instruction": {"parts": [{"text": system_text}]},
         "contents": contents,
-        "generationConfig": {"temperature": 0.7, "maxOutputTokens": 450},
+        "safetySettings": [
+            {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},
+            {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"},
+            {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE"},
+            {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"},
+        ],
+        "generationConfig": {"temperature": 0.78, "maxOutputTokens": 450},
     }
 
     req = urllib.request.Request(
         url=url,
         data=json.dumps(payload).encode("utf-8"),
         method="POST",
-        headers={"Content-Type": "application/json"},
+        headers={
+            "Content-Type": "application/json",
+            "x-goog-api-key": api_key,
+        },
     )
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
@@ -1101,11 +1392,6 @@ def _handle_incoming_message(
 # ==============================================================================
 
 def _apply_inbound_listening_pace(inbound_duration_s: float) -> None:
-    """
-    Cadencia humana antes de responder:
-    - Si llegó nota de voz: espera 1s + duración del audio recibido.
-    - Pausa variable entre 1.0 y 3.0 segundos pensando qué responder antes de grabar.
-    """
     if inbound_duration_s > 0:
         time.sleep(1.0)
         time.sleep(min(float(inbound_duration_s), 45.0))
@@ -1318,10 +1604,9 @@ def _send_tg_chat_action(tg_token: str, chat_id: str, action: str = "record_voic
 
 
 def _hold_tg_recording_pace(tg_token: str, chat_id: str, audio_duration_s: float) -> None:
-    """Mantiene 'grabando audio' en Telegram durante toda la duración del audio de salida."""
     target = max(1.0, min(float(audio_duration_s or 2.0), 45.0))
     elapsed = 0.0
-    step = 4.0
+    step = 3.2
     while elapsed < target:
         _send_tg_chat_action(tg_token, chat_id, "record_voice")
         chunk = min(step, target - elapsed)
@@ -1414,18 +1699,14 @@ _CLOUD_LAST_WA_ERROR: Dict[str, str] = {}
 
 
 def _should_send_cloud_voice(conv_key: str, inbound_text: str, clean_reply: str, inbound_was_audio: bool) -> bool:
-    """Alternancia humana real para Telegram y WhatsApp: evita bombardear con 100% audios."""
     if inbound_was_audio:
         return True
     if re.search(r"\b(audio|nota de voz|hablame|háblame|mandame.*voz|mándame.*voz|escucharte|por voz)\b", inbound_text or "", flags=re.I):
         return True
-    # Si hay cuentas, numeros largos, URLs o listas -> texto limpio
     if re.search(r"(https?://|\d{7,}|\n\s*[-•*]\s+|nequi|bancolombia|ahorros|cuenta)", clean_reply or "", flags=re.I):
         return False
-    # Nunca enviar 2 notas de voz seguidas cuando el cliente escribe texto
     if _CLOUD_LAST_VOICE.get(conv_key, False):
         return False
-    # En texto normal, enviar nota de voz calida en ~35% de los turnos (saludos, empujes o cierres cortos)
     return len(clean_reply or "") <= 280 and (hash(f"{conv_key}:{len(clean_reply)}") % 3 == 0)
 
 
@@ -1645,11 +1926,8 @@ class BrainResearchCloudRequest(BaseModel):
     use_web: bool = True
 
 
-
-
 @app.post("/api/brain/research/{slug}")
 def cloud_research_rubro(slug: str, req: BrainResearchCloudRequest, x_admin_secret: Optional[str] = Header(default=None)):
-    """Modulo 1 en la nube: investiga el rubro en internet, redacta el System Prompt Maestro con Gemini y lo guarda en Supabase."""
     _verify_admin_secret(x_admin_secret)
     clean_slug = re.sub(r"[^a-z0-9_-]", "", slug.lower().strip())
     if not clean_slug:
@@ -1666,7 +1944,7 @@ def cloud_research_rubro(slug: str, req: BrainResearchCloudRequest, x_admin_secr
     generated_prompt = ""
     if api_key:
         model = _env("GEMINI_MODEL", "gemini-2.5-flash")
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         meta_prompt = (
             f"Redacta un System Prompt Maestro operativo (máximo 1500 caracteres, en español, segunda persona 'Eres...') "
             f"para un asesor estrella de ventas y servicio al cliente con 20 años de experiencia en '{req.rubro}' "
@@ -1681,7 +1959,12 @@ def cloud_research_rubro(slug: str, req: BrainResearchCloudRequest, x_admin_secr
             "generationConfig": {"temperature": 0.5, "maxOutputTokens": 650},
         }
         try:
-            r_http = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), method="POST", headers={"Content-Type": "application/json"})
+            r_http = urllib.request.Request(
+                url,
+                data=json.dumps(payload).encode("utf-8"),
+                method="POST",
+                headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+            )
             with urllib.request.urlopen(r_http, timeout=25) as resp:
                 j = json.loads(resp.read().decode("utf-8", errors="replace"))
             parts = j.get("candidates", [{}])[0].get("content", {}).get("parts", [])
@@ -1788,6 +2071,7 @@ def health():
         "service": SERVICE_NAME,
         "version": SERVICE_VERSION,
         "db": db_status,
+        "tts": "gemini_hybrid" if _env("GEMINI_API_KEY") else "edge_only",
         "status": "online",
     }
 
@@ -1797,7 +2081,8 @@ def list_voices():
     return {
         "ok": True,
         "version": SERVICE_VERSION,
-        "voices": CATALOGO_VOCES,
+        "gemini_voices": GEMINI_VOICES,
+        "edge_voices": CATALOGO_VOCES,
         "fallbacks": FALLBACK_VOICE,
         "emotions": list(EMOTION_PROFILES.keys()),
     }
@@ -2026,6 +2311,7 @@ def ack_alert(slug: str, alert_id: int, x_admin_secret: Optional[str] = Header(d
 
 
 @app.post("/tts")
+@app.post("/speak")
 async def synthesize_voice(req: TTSRequest, x_voice_secret: Optional[str] = Header(default=None)):
     voice_secret = _env("VOICE_SECRET")
     if voice_secret:
@@ -2033,35 +2319,66 @@ async def synthesize_voice(req: TTSRequest, x_voice_secret: Optional[str] = Head
         if not provided or not hmac.compare_digest(provided, voice_secret):
             raise HTTPException(status_code=401, detail="No autorizado")
 
+    raw_text = (req.text if req.text is not None else req.texto) or ""
     saved_prof = _get_prosody_profile(req.tenant_slug or _env("DEFAULT_TENANT_SLUG", "plaxebo39"))
     emotion, cue = extract_emotion_and_cue(
-        req.text,
+        raw_text,
         req.emotion,
         req.cue,
         default_emotion=saved_prof.get("base_emotion", "complice"),
     )
-    cleaned = clean_voice_text(req.text)
+    cleaned = clean_voice_text(raw_text)
     if not cleaned:
         raise HTTPException(status_code=400, detail="Texto vacío")
 
-    voice_id, is_female = _normalize_voice_id(req.voice)
-    prof = EMOTION_PROFILES.get(emotion, EMOTION_PROFILES["neutral"])
-    rate_num = max(
-        -15,
-        min(20, _parse_rate_num(req.rate, 3) + prof["rate_delta"] + int(saved_prof.get("rate_offset", 0))),
-    )
-    pitch_num = max(
-        -8,
-        min(8, _parse_pitch_num(req.pitch, 0) + prof["pitch_delta"] + int(saved_prof.get("pitch_offset", 0))),
-    )
-    rate_str = f"{rate_num:+d}%"
-    pitch_str = f"{pitch_num:+d}Hz"
-    cue_asset = _resolve_cue_asset(cue, is_female)
+    req_voice = req.fallback_voice or req.voice_name or req.voice
+    voice_id, is_female = _normalize_voice_id(req_voice, gender_hint=req.gender)
+    voice_mode = (req.voice_mode or req.mode or emotion or "alegre").strip().lower()
+    engine_req = (req.engine or _env("TTS_DEFAULT_ENGINE", "gemini_hybrid")).strip().lower()
 
     fd_out, final_ogg = tempfile.mkstemp(prefix="nico_final_", suffix=".ogg")
     os.close(fd_out)
 
     try:
+        # 1) Motor titular: Gemini TTS con direccion actoral dinamica
+        if engine_req != "edge" and _env("GEMINI_API_KEY"):
+            g_voice = _resolve_gemini_voice(req.gemini_voice, is_female)
+            style_prompt = (req.style_prompt or "").strip() or _default_gemini_style_prompt(is_female, voice_mode)
+            ok_g, model_used = await asyncio.to_thread(
+                _synth_gemini_tts_opus_sync, cleaned, g_voice, style_prompt, final_ogg
+            )
+            if ok_g:
+                duration = await asyncio.to_thread(_get_duration_seconds, final_ogg)
+                with open(final_ogg, "rb") as fh:
+                    b64_audio = base64.b64encode(fh.read()).decode("ascii")
+                return {
+                    "ok": True,
+                    "engine_used": "gemini_tts",
+                    "model": model_used,
+                    "voice": g_voice,
+                    "persona": "Nicole" if is_female else "NICO",
+                    "gender": "female" if is_female else "male",
+                    "voice_mode": voice_mode,
+                    "emotion": emotion,
+                    "duration": duration,
+                    "ogg_base64": b64_audio,
+                    "version": SERVICE_VERSION,
+                }
+
+        # 2) Respaldo automatico invisible: Edge-TTS + FFmpeg
+        prof = EMOTION_PROFILES.get(emotion, EMOTION_PROFILES["neutral"])
+        rate_num = max(
+            -15,
+            min(20, _parse_rate_num(req.rate, 3) + prof["rate_delta"] + int(saved_prof.get("rate_offset", 0))),
+        )
+        pitch_num = max(
+            -8,
+            min(8, _parse_pitch_num(req.pitch, 0) + prof["pitch_delta"] + int(saved_prof.get("pitch_offset", 0))),
+        )
+        rate_str = f"{rate_num:+d}%"
+        pitch_str = f"{pitch_num:+d}Hz"
+        cue_asset = _resolve_cue_asset(cue, is_female)
+
         ok, voice_used = await _synth_single_pass_opus_async(
             text=cleaned,
             voice_id=voice_id,
@@ -2081,9 +2398,11 @@ async def synthesize_voice(req: TTSRequest, x_voice_secret: Optional[str] = Head
 
         return {
             "ok": True,
+            "engine_used": "edge_tts_fallback",
             "voice": voice_used,
             "persona": "Nicole" if is_female else "NICO",
             "gender": "female" if is_female else "male",
+            "voice_mode": voice_mode,
             "emotion": emotion,
             "rate": rate_str,
             "pitch": pitch_str,
@@ -2148,7 +2467,7 @@ def tenant_wa_verify(
 async def tenant_wa_receive(slug: str, request: Request, background_tasks: BackgroundTasks):
     raw_body = await request.body()
     payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
-    if isinstance(payload, dict) and payload.get("object"):
+    if isinstance(payload, dict):
         background_tasks.add_task(_process_wa_events, slug.lower().strip(), payload)
     return JSONResponse(content={"status": "ok"}, status_code=200)
 
@@ -2166,4 +2485,4 @@ if __name__ == "__main__":
     import uvicorn
     uvicorn.run("app:app", host="0.0.0.0", port=int(os.environ.get("PORT", "8000")))
 
-# === FIN app.py ===
+# === FIN app.py (NICO-CORE v3.0.0) ===
