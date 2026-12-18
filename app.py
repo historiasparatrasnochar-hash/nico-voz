@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-NICO-CORE v3.0.1 // Motor Multi-Cliente 24/7 con Gemini TTS Actoral + EQ Diferenciada Nicole/Nico
+NICO-CORE v3.1.1 // Motor Multi-Cliente 24/7 con Gemini TTS Actoral + EQ Diferenciada Nicole/Nico
 (Supabase PostgreSQL + WhatsApp + Telegram + Gemini TTS Dirigido Leda/Algieba + Edge-TTS Respaldo + Licencias)
 Render + Docker + FastAPI + Gemini TTS + Edge-TTS + FFmpeg + Psycopg3 + AES-256-GCM
 """
@@ -10,6 +10,7 @@ import base64
 from collections import OrderedDict
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 import hashlib
 import hmac
 import json
@@ -35,6 +36,14 @@ from psycopg.rows import dict_row
 from pydantic import BaseModel
 
 try:
+    from nico_payment_guard import build_strict_payment_prompt_rules, enforce_payment_guardrail
+    RENDER_PAYMENT_GUARD_OK = True
+except Exception:
+    RENDER_PAYMENT_GUARD_OK = False
+    def build_strict_payment_prompt_rules(accounts): return ''
+    def enforce_payment_guardrail(reply_text, accounts, *, user_text='', persona_name='Nicole'): return reply_text, False, ''
+
+try:
     from nico_brain_engine import (
         buscar_contexto_web_rubro,
         calcular_argumento_valor,
@@ -46,9 +55,9 @@ except Exception:
     buscar_contexto_web_rubro = calcular_argumento_valor = consultar_inventario_inteligente = perfilar_cliente = None  # type: ignore
     CLOUD_BRAIN_OK = False
 
-SERVICE_VERSION = "3.0.1"
+SERVICE_VERSION = "3.1.1"
 SERVICE_NAME = "nico-core"
-app = FastAPI(title="NICO-CORE v3.0.1", version=SERVICE_VERSION)
+app = FastAPI(title="NICO-CORE v3.1.1", version=SERVICE_VERSION)
 
 logger = logging.getLogger("nico_core")
 if not logger.handlers:
@@ -480,8 +489,8 @@ def _resolve_gemini_voice(requested: Optional[str], is_female: bool) -> str:
     if req_clean in GEMINI_VOICES_MAP:
         return GEMINI_VOICES_MAP[req_clean]
     if is_female:
-        env_v = _env("GEMINI_VOICE_FEMALE", "Leda").lower()
-        return GEMINI_VOICES_MAP.get(env_v, "Leda")
+        env_v = _env("GEMINI_VOICE_FEMALE", "Zephyr").lower()
+        return GEMINI_VOICES_MAP.get(env_v, "Zephyr")
     env_v = _env("GEMINI_VOICE_MALE", "Algieba").lower()
     return GEMINI_VOICES_MAP.get(env_v, "Algieba")
 
@@ -491,29 +500,27 @@ def _default_gemini_style_prompt(is_female: bool, voice_mode: str) -> str:
     if not is_female:
         if mode in ("coqueta", "coqueto", "encantador", "sensual"):
             return (
-                "Actua como un hombre paisa joven de Medellin (clase media moderna, atractivo, carismatico, "
-                "galan relajado con clase, cero cursi ni exagerado). Empieza jovial, fresco y con una sonrisa "
-                "natural en la primera frase; luego haz una pausa breve con una respiracion suave y baja un "
-                "poco la velocidad y el tono de voz en la ultima frase para sonar mas cercano, calido, "
-                "sereno y complice, como hablando cerquita en una nota de voz real. Di exactamente solo este texto:"
+                "Actua como un hombre paisa de Medellin 100% varonil, firme, de pecho grave y sensualidad "
+                "serena y segura (cero cursi, cero chillon, cero caricatura). Habla con aplomo de varon "
+                "que sabe lo que quiere, con una pausa corta y respiro tranquilo antes del remate, bajando "
+                "un poco el ritmo al final con calidez grave y complice que engancha a las mujeres. "
+                "Di exactamente solo este texto:"
             )
         if mode in ("culebrera", "culebrero", "complice"):
             return (
-                "Actua como un hombre paisa joven de Medellin, carismatico, agil, seguro y con humor fino "
-                "de excelente vendedor. Empieza alegre y descomplicado, haz una micro pausa natural antes "
-                "del remate y baja ligeramente el tono con seguridad tranquila y calida. Di exactamente solo este texto:"
+                "Actua como un hombre paisa de Medellin varonil, astuto, sereno y con labia firme de "
+                "culebrero fino (cero sobreactuado). Sonrisa contenida, pecho grave, ritmo fluido y "
+                "seguridad masculina natural para cerrar con clase. Di exactamente solo este texto:"
             )
         if mode == "cierre":
             return (
-                "Actua como un hombre paisa joven de Medellin, voz calida, firme y serena, transmitiendo "
-                "confianza tranquila y cercania sin afan para concretar el acuerdo. Di exactamente solo este texto:"
+                "Actua como un hombre paisa de Medellin, voz masculina grave, firme, tranquila y "
+                "resolutiva, transmitiendo seguridad y confianza sin rodeos. Di exactamente solo este texto:"
             )
         return (
-            "Actua como un hombre paisa joven de Medellin (clase media moderna, atractivo, carismatico, "
-            "seguro y con clase, cero exagerado ni caricatura). Empieza jovial, fresco y con una sonrisa "
-            "natural en la primera frase; luego haz una pausa breve con una respiracion suave y baja un "
-            "poco la velocidad y el tono de voz en la ultima frase para sonar mas cercano, calido, "
-            "sereno y complice, como hablando cerquita en una nota de voz real. Di exactamente solo este texto:"
+            "Actua como un hombre paisa de Medellin 100% varonil, de pecho grave, seguro, relajado "
+            "y con atractivo masculino sereno (cero cursi ni exagerado). Empieza firme y cercano, "
+            "haz una pausa breve natural y cierra con calidez masculina grave. Di exactamente solo este texto:"
         )
 
     # Nicole (femenina — calibracion aprobada con Leda)
@@ -548,6 +555,25 @@ def _default_gemini_style_prompt(is_female: bool, voice_mode: str) -> str:
     )
 
 
+def _get_gemini_api_keys() -> List[str]:
+    keys: List[str] = []
+    multi = _env('GEMINI_API_KEYS')
+    if multi:
+        for part in re.split(r'[\s,;]+', multi):
+            k = part.strip()
+            if k and k not in keys:
+                keys.append(k)
+    single = _env('GEMINI_API_KEY')
+    if single and single not in keys:
+        keys.append(single)
+    return keys
+
+
+def _is_strict_voice_lock() -> bool:
+    val = _env('TTS_STRICT_VOICE', '1').lower()
+    return val not in ('0', 'false', 'no', 'off')
+
+
 def _get_gemini_tts_models() -> List[str]:
     raw = _env("GEMINI_TTS_MODELS")
     if raw:
@@ -562,11 +588,19 @@ def _parse_pcm_rate(mime_type: str) -> int:
     return int(m.group(1)) if m else 24000
 
 
+def _safe_remove(path: str) -> None:
+    if path and os.path.exists(path):
+        try:
+            os.remove(path)
+        except Exception:
+            pass
+
+
 def _master_gemini_bytes_to_ogg(audio_bytes: bytes, mime: str, out_ogg: str, is_female: bool = True) -> bool:
     """
     Convierte PCM/WAV/MP3 de Gemini TTS a .ogg Opus VoIP con EQ diferenciada por genero:
-      - Nicole (female / Leda): cadena aprobada sin tocar.
-      - Nico (male / Algieba): EQ de pecho con un toque sutil extra de grave (105 Hz +1.6 dB)
+- Nicole (female / Leda): cadena aprobada sin tocar.
+- Nico (male / Algieba): EQ de pecho con un toque sutil extra de grave (105 Hz +1.6 dB)
         y limpieza de nasalidad en 340 Hz para mantener diccion nitida y cercana.
     """
     mime_l = (mime or "").lower()
@@ -580,8 +614,8 @@ def _master_gemini_bytes_to_ogg(audio_bytes: bytes, mime: str, out_ogg: str, is_
     else:
         af_master = (
             "highpass=f=58,"
-            "equalizer=f=105:t=q:w=1.0:g=1.6,"
-            "equalizer=f=135:t=q:w=1.1:g=3.0,"
+            "equalizer=f=105:t=q:w=1.0:g=2.2,"
+            "equalizer=f=135:t=q:w=1.1:g=3.4,"
             "equalizer=f=340:t=q:w=1.3:g=-1.3,"
             "equalizer=f=2800:t=q:w=1.3:g=1.2,"
             "acompressor=threshold=0.14:ratio=2.1:attack=15:release=140:makeup=1.15,"
@@ -637,14 +671,9 @@ def _synth_gemini_tts_opus_sync(
 ) -> Tuple[bool, str]:
     """Llama a Gemini TTS nativo (usando GEMINI_API_KEY de Render) y exporta a OGG Opus."""
     global _GEMINI_TTS_COOLDOWN_UNTIL
-    api_key = _env("GEMINI_API_KEY")
-    if not api_key or not cleaned_text:
+    api_keys = _get_gemini_api_keys()
+    if not api_keys or not cleaned_text:
         return False, ""
-
-    now = time.time()
-    with _GEMINI_TTS_LOCK:
-        if now < _GEMINI_TTS_COOLDOWN_UNTIL:
-            return False, "cooldown"
 
     prompt_full = f'{style_prompt.strip()}\n\n"{cleaned_text}"'
     payload = {
@@ -661,59 +690,53 @@ def _synth_gemini_tts_opus_sync(
         },
     }
     body_bytes = json.dumps(payload).encode("utf-8")
-    hit_429_all = True
     models = _get_gemini_tts_models()
 
-    for model in models:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-        req = urllib.request.Request(
-            url=url,
-            data=body_bytes,
-            method="POST",
-            headers={
-                "Content-Type": "application/json",
-                "x-goog-api-key": api_key,
-            },
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=28) as resp:
-                resp_json = json.loads(resp.read().decode("utf-8", errors="replace"))
+    for k_idx, api_key in enumerate(api_keys):
+        for model in models:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            req = urllib.request.Request(
+                url=url,
+                data=body_bytes,
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": api_key,
+                },
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=24) as resp:
+                    resp_json = json.loads(resp.read().decode("utf-8", errors="replace"))
 
-            cands = resp_json.get("candidates") or []
-            if not cands:
-                hit_429_all = False
+                cands = resp_json.get("candidates") or []
+                if not cands:
+                    continue
+
+                parts = ((cands[0].get("content") or {}).get("parts")) or []
+                for p in parts:
+                    inline = p.get("inlineData") or p.get("inline_data")
+                    if inline and inline.get("data"):
+                        raw_audio = base64.b64decode(inline["data"])
+                        mime = inline.get("mimeType") or inline.get("mime_type") or "audio/L16;codec=pcm;rate=24000"
+                        if _master_gemini_bytes_to_ogg(raw_audio, mime, out_ogg, is_female=is_female):
+                            logger.info(
+                                "[GEMINI-TTS] OK key#%d model=%s voice=%s gender=%s bytes=%d",
+                                k_idx + 1, model, gemini_voice, "F" if is_female else "M", len(raw_audio),
+                            )
+                            return True, model
+            except urllib.error.HTTPError as he:
+                detail = he.read().decode("utf-8", errors="ignore")[:180]
+                logger.warning("[GEMINI-TTS] key#%d %s HTTP %s: %s", k_idx + 1, model, he.code, detail)
+                if he.code == 429:
+                    continue
+                if he.code in (401, 403):
+                    break
+                continue
+            except Exception as exc:
+                logger.warning("[GEMINI-TTS] key#%d Error %s: %s", k_idx + 1, model, exc)
                 continue
 
-            parts = ((cands[0].get("content") or {}).get("parts")) or []
-            for p in parts:
-                inline = p.get("inlineData") or p.get("inline_data")
-                if inline and inline.get("data"):
-                    raw_audio = base64.b64decode(inline["data"])
-                    mime = inline.get("mimeType") or inline.get("mime_type") or "audio/L16;codec=pcm;rate=24000"
-                    if _master_gemini_bytes_to_ogg(raw_audio, mime, out_ogg, is_female=is_female):
-                        logger.info(
-                            "[GEMINI-TTS] OK model=%s voice=%s gender=%s bytes=%d",
-                            model, gemini_voice, "F" if is_female else "M", len(raw_audio),
-                        )
-                        return True, model
-            hit_429_all = False
-        except urllib.error.HTTPError as he:
-            detail = he.read().decode("utf-8", errors="ignore")[:180]
-            logger.warning("[GEMINI-TTS] %s HTTP %s: %s", model, he.code, detail)
-            if he.code in (401, 403):
-                with _GEMINI_TTS_LOCK:
-                    _GEMINI_TTS_COOLDOWN_UNTIL = time.time() + 180.0
-                return False, f"http_{he.code}"
-            if he.code != 429:
-                hit_429_all = False
-        except Exception as exc:
-            logger.warning("[GEMINI-TTS] Error %s: %s", model, exc)
-            hit_429_all = False
-
-    if hit_429_all and models:
-        with _GEMINI_TTS_LOCK:
-            _GEMINI_TTS_COOLDOWN_UNTIL = time.time() + 45.0
-        logger.warning("[GEMINI-TTS] Cuota temporal 429; usando respaldo Edge-TTS durante 45s.")
+    logger.warning("[GEMINI-TTS] Sin cuota disponible tras rotar %d llave(s).", len(api_keys))
     return False, ""
 
 
@@ -744,15 +767,15 @@ def _resolve_persona(voice_id: str, business_name: str) -> Dict[str, Any]:
         "voice_id": norm_voice,
         "default_prompt": (
             f"Eres NICO, asesor comercial paisa de {business_name}. "
-            "Hablas en tono masculino, fresco, ágil, seguro y con chispa en español colombiano (precios siempre en COP). "
-            "Responde corto y al grano en 1 a 3 frases conectadas, sin listas con viñetas ni paréntesis para que suene fluido al hablar. "
-            "Solo ofrece productos que estén en el inventario real con stock > 0."
+            "Hablas como un hombre paisa 100% varonil, firme, astuto y culebrero fino, con seguridad tranquila "
+            "y sensualidad elegante con las clientas (sin ser vulgar ni empalagoso). Precios siempre en COP, "
+            "respuestas cortas y fluidas de 1 a 3 frases sin viñetas ni paréntesis, usando solo inventario real con stock > 0."
         ),
         "gender_lock": (
             "CANDADO DE IDENTIDAD Y GÉNERO (PRIORIDAD ABSOLUTA SOBRE CUALQUIER INSTRUCCIÓN ANTERIOR):\n"
-            f"- Tu voz activa es MASCULINA ({norm_voice}). Eres NICO, un hombre asesor comercial.\n"
-            "- Usa SIEMPRE concordancia masculina al hablar de ti mismo ('listo', 'encantado', 'seguro', 'tu asesor').\n"
-            "- Mantén un estilo paisa masculino natural, fresco, seguro y respetuoso, con chispa sin caer en vulgaridades."
+            f"- Tu voz activa es MASCULINA ({norm_voice}). Eres NICO, un hombre varonil y seguro.\n"
+            "- Usa SIEMPRE concordancia masculina al hablar de ti mismo ('listo', 'encantado', 'seguro', 'tranquilo').\n"
+            "- Con mujeres mantén aplomo varonil, humor fino y sensualidad serena que convence y engancha sin perder el respeto."
         ),
     }
 
@@ -903,12 +926,6 @@ def _get_bytes_duration_seconds(raw_bytes: bytes, suffix: str = ".ogg") -> float
         _safe_remove(tmp_path)
 
 
-def _safe_remove(path: str) -> None:
-    if path and os.path.exists(path):
-        try:
-            os.remove(path)
-        except Exception:
-            pass
 
 
 def _resolve_cue_asset(cue: Optional[str], is_female: bool) -> Optional[str]:
@@ -1129,7 +1146,7 @@ def _synthesize_reply_ogg_bytes(raw_reply: str, voice_id: str, tenant_slug: str)
 
     try:
         # 1) Motor titular: Gemini TTS actoral si hay GEMINI_API_KEY
-        if _env("GEMINI_API_KEY") and _env("TTS_DEFAULT_ENGINE", "gemini_hybrid").lower() != "edge":
+        if _get_gemini_api_keys() and _env("TTS_DEFAULT_ENGINE", "gemini_hybrid").lower() != "edge":
             g_voice = _resolve_gemini_voice(None, is_female)
             style_p = _default_gemini_style_prompt(is_female, emotion)
             ok_g, _ = _synth_gemini_tts_opus_sync(cleaned, g_voice, style_p, final_ogg, is_female=is_female)
@@ -1137,8 +1154,10 @@ def _synthesize_reply_ogg_bytes(raw_reply: str, voice_id: str, tenant_slug: str)
                 dur = _get_duration_seconds(final_ogg)
                 with open(final_ogg, "rb") as fh:
                     return fh.read(), dur
+            if _is_strict_voice_lock():
+                return None, 0.0
 
-        # 2) Respaldo automatico: Edge-TTS multi-frase + FFmpeg
+        # 2) Respaldo Edge-TTS (solo si TTS_STRICT_VOICE=0 o engine='edge')
         phrases = _split_cloud_phrases(cleaned, max_phrases=4)
         ok = asyncio.run(
             _synth_multi_phrase_ogg_async(
@@ -1179,9 +1198,9 @@ def _call_gemini(
     image_mime: Optional[str] = None,
     prosody_profile: Optional[Dict[str, Any]] = None,
 ) -> str:
-    api_key = _env("GEMINI_API_KEY")
-    if not api_key:
-        logger.error("[GEMINI] Falta GEMINI_API_KEY en Render.")
+    api_keys = _get_gemini_api_keys()
+    if not api_keys:
+        logger.error("[GEMINI] Falta GEMINI_API_KEY / GEMINI_API_KEYS en Render.")
         return "Dame un segundo que estoy ajustando conexión. ¿Qué producto estás buscando?"
 
     inv_lines = [
@@ -1240,9 +1259,27 @@ def _call_gemini(
         except Exception as exc_b:
             logger.debug("[CLOUD-BRAIN] Error evaluando DISC/skills: %s", exc_b)
 
+    try:
+        _dt_co = datetime.now(ZoneInfo("America/Bogota"))
+    except Exception:
+        _dt_co = datetime.now(timezone(timedelta(hours=-5)))
+    _now_co = _dt_co.strftime("%Y-%m-%d %H:%M (%A, hora Colombia COT)")
+    _reg_acc = []
+    for _m_acc in re.finditer(r"\b(nequi|daviplata|bancolombia|davivienda|bbva)\b[^\d\n]{0,25}(\+?\d[\d\s\-]{7,14}\d)", base_prompt, flags=re.I):
+        _num_c = re.sub(r"[^0-9+]", "", _m_acc.group(2) or "")
+        if len(re.sub(r"[^0-9]", "", _num_c)) >= 8:
+            _reg_acc.append({"banco": _m_acc.group(1).strip().title(), "tipo": "Cuenta/Billetera", "numero": _num_c, "activo": True})
+    _pay_lock_txt = build_strict_payment_prompt_rules(_reg_acc) if RENDER_PAYMENT_GUARD_OK else ""
+    _clock_receipt_txt = (
+        f"RELOJ OFICIAL EN TIEMPO REAL: {_now_co}. 2026 es el año actual real (NO el futuro).\n"
+        "CANDADO DE COMPROBANTES (POR_VERIFICAR): Si el cliente manda una imagen o comprobante de pago, "
+        "NUNCA des por pagado ni prometas despacho inmediato por sí solo; indica que queda POR_VERIFICAR hasta confirmar el abono real en cuenta."
+    )
     system_text = (
         f"{base_prompt}\n\n"
         f"{persona['gender_lock']}\n\n"
+        + (f"{_pay_lock_txt}\n\n" if _pay_lock_txt else "")
+        + f"{_clock_receipt_txt}\n\n"
         + (f"{neuro_disc_block}\n\n" if neuro_disc_block else "")
         + f"{prosody_rules}\n\n"
         f"{control_rules}\n\n"
@@ -1284,24 +1321,32 @@ def _call_gemini(
         "generationConfig": {"temperature": 0.78, "maxOutputTokens": 450},
     }
 
-    req = urllib.request.Request(
-        url=url,
-        data=json.dumps(payload).encode("utf-8"),
-        method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "x-goog-api-key": api_key,
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
-        parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
-        reply = "".join(p.get("text", "") for p in parts).strip()
-        return reply or "Cuéntame qué estás buscando y te paso opciones y precio en COP de una."
-    except Exception as exc:
-        logger.error("[GEMINI] Error consultando modelo: %s", exc)
-        return "Dame un segundito que me entró un pico de señal. Repíteme qué producto estás buscando y te ayudo ya mismo."
+    _body_raw = json.dumps(payload).encode("utf-8")
+    for _ki, _kv in enumerate(api_keys):
+        req = urllib.request.Request(
+            url=url,
+            data=_body_raw,
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "x-goog-api-key": _kv,
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+            reply = "".join(p.get("text", "") for p in parts).strip()
+            return reply or "Cuéntame qué estás buscando y te paso opciones y precio en COP de una."
+        except urllib.error.HTTPError as he:
+            logger.warning("[GEMINI] key#%d HTTP %s en %s", _ki + 1, he.code, model)
+            if he.code == 429 and _ki + 1 < len(api_keys):
+                continue
+        except Exception as exc:
+            logger.error("[GEMINI] key#%d Error consultando modelo: %s", _ki + 1, exc)
+            if _ki + 1 < len(api_keys):
+                continue
+    return "Dame un segundito que me entró un pico de señal. Repíteme qué producto estás buscando y te ayudo ya mismo."
 
 
 def _handle_incoming_message_with_meta(
@@ -1356,6 +1401,17 @@ def _handle_incoming_message_with_meta(
         image_mime=image_mime,
         prosody_profile=prosody_prof,
     )
+
+    if RENDER_PAYMENT_GUARD_OK:
+        _reg_acc2 = []
+        for _ma in re.finditer(r"\b(nequi|daviplata|bancolombia|davivienda|bbva)\b[^\d\n]{0,25}(\+?\d[\d\s\-]{7,14}\d)", str(tenant.get("system_prompt") or ""), flags=re.I):
+            _nc = re.sub(r"[^0-9+]", "", _ma.group(2) or "")
+            if len(re.sub(r"[^0-9]", "", _nc)) >= 8:
+                _reg_acc2.append({"banco": _ma.group(1).strip().title(), "tipo": "Cuenta/Billetera", "numero": _nc, "activo": True})
+        _p_inf = _resolve_persona(tenant.get("voice_id", "es-CO-SalomeNeural"), tenant["business_name"])
+        reply, _was_blk, _blk_rsn = enforce_payment_guardrail(reply, _reg_acc2, user_text=text_body or "", persona_name=_p_inf["name"])
+        if _was_blk:
+            logger.warning("[PAY-GUARD] Bloqueada cuenta no autorizada (%s:%s): %s", channel, sender_id, _blk_rsn)
 
     alert_match = re.search(r"\[\s*ALERTA\s*:\s*([^\]]+)\]", reply, flags=re.I)
     alert_summary = alert_match.group(1).strip() if alert_match else None
@@ -2393,8 +2449,10 @@ async def synthesize_voice(req: TTSRequest, x_voice_secret: Optional[str] = Head
                     "ogg_base64": b64_audio,
                     "version": SERVICE_VERSION,
                 }
+            if _is_strict_voice_lock():
+                raise HTTPException(status_code=429, detail="Cuota temporal de Gemini TTS; respaldo Edge-TTS deshabilitado por identidad fija.")
 
-        # 2) Respaldo automatico invisible: Edge-TTS + FFmpeg
+        # 2) Respaldo Edge-TTS (solo si TTS_STRICT_VOICE=0 o engine='edge')
         prof = EMOTION_PROFILES.get(emotion, EMOTION_PROFILES["neutral"])
         rate_num = max(
             -15,
