@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-NICO-CORE v3.1.1 // Motor Multi-Cliente 24/7 con Gemini TTS Actoral + EQ Diferenciada Nicole/Nico
-(Supabase PostgreSQL + WhatsApp + Telegram + Gemini TTS Dirigido Leda/Algieba + Edge-TTS Respaldo + Licencias)
+NICO-CORE v33.0 // Motor Multi-Cliente 24/7 (Ximena Zephyr / Nico Algieba + Quantico + Voz-Espejo + Doble API Failover)
+(Supabase PostgreSQL + WhatsApp + Telegram + Gemini TTS Dirigido Zephyr/Algieba + Quantico 92% + Licencias)
 Render + Docker + FastAPI + Gemini TTS + Edge-TTS + FFmpeg + Psycopg3 + AES-256-GCM
 """
 
@@ -41,7 +41,7 @@ try:
 except Exception:
     RENDER_PAYMENT_GUARD_OK = False
     def build_strict_payment_prompt_rules(accounts): return ''
-    def enforce_payment_guardrail(reply_text, accounts, *, user_text='', persona_name='Nicole'): return reply_text, False, ''
+    def enforce_payment_guardrail(reply_text, accounts, *, user_text='', persona_name='Ximena'): return reply_text, False, ''
 
 try:
     from nico_brain_engine import (
@@ -55,9 +55,17 @@ except Exception:
     buscar_contexto_web_rubro = calcular_argumento_valor = consultar_inventario_inteligente = perfilar_cliente = None  # type: ignore
     CLOUD_BRAIN_OK = False
 
-SERVICE_VERSION = "3.1.1"
+try:
+    from quantico_profiler import QuanticoProfiler, VERBAL_INTENT_HARD_CAP
+    CLOUD_QUANTICO_OK = True
+except Exception:
+    QuanticoProfiler = None  # type: ignore
+    VERBAL_INTENT_HARD_CAP = 92.0
+    CLOUD_QUANTICO_OK = False
+
+SERVICE_VERSION = "33.0"
 SERVICE_NAME = "nico-core"
-app = FastAPI(title="NICO-CORE v3.1.1", version=SERVICE_VERSION)
+app = FastAPI(title="NICO-CORE v33.0", version=SERVICE_VERSION)
 
 logger = logging.getLogger("nico_core")
 if not logger.handlers:
@@ -72,6 +80,27 @@ _WA_SEEN_IDS: "OrderedDict[str, float]" = OrderedDict()
 
 _GEMINI_TTS_LOCK = threading.Lock()
 _GEMINI_TTS_COOLDOWN_UNTIL = 0.0
+_GEMINI_KEY_COOLDOWNS: Dict[str, float] = {}
+_GEMINI_FAILOVER_EVENTS: List[Dict[str, Any]] = []
+_CLOUD_QUANTICO_INST: Optional[Any] = None
+_CLOUD_QUANTICO_LOCK = threading.Lock()
+
+
+def _get_cloud_quantico() -> Optional[Any]:
+    global _CLOUD_QUANTICO_INST
+    if not CLOUD_QUANTICO_OK or QuanticoProfiler is None:
+        return None
+    if _CLOUD_QUANTICO_INST is not None:
+        return _CLOUD_QUANTICO_INST
+    with _CLOUD_QUANTICO_LOCK:
+        if _CLOUD_QUANTICO_INST is None:
+            db_path = _env("QUANTICO_DB_PATH", "/tmp/quantico_cloud.db") or "/tmp/quantico_cloud.db"
+            try:
+                _CLOUD_QUANTICO_INST = QuanticoProfiler(db_path=db_path, default_persona="xime")
+            except Exception as exc_q:
+                logger.warning("[QUANTICO-CLOUD] No se pudo inicializar SQLite en %s: %s", db_path, exc_q)
+                return None
+    return _CLOUD_QUANTICO_INST
 
 # ==============================================================================
 # CONFIGURACION Y ENTORNO
@@ -321,7 +350,7 @@ CATALOGO_VOCES: Dict[str, List[str]] = {
 }
 
 GEMINI_VOICES: Dict[str, List[str]] = {
-    "female": ["Leda", "Aoede", "Zephyr", "Kore", "Callirrhoe", "Autonoe"],
+    "female": ["Zephyr", "Aoede", "Leda", "Kore", "Callirrhoe", "Autonoe"],
     "male": ["Algieba", "Puck", "Orus", "Charon", "Fenrir", "Achird"],
 }
 GEMINI_VOICES_MAP = {
@@ -329,7 +358,6 @@ GEMINI_VOICES_MAP = {
 }
 GEMINI_TTS_DEFAULT_MODELS = [
     "gemini-2.5-flash-preview-tts",
-    "gemini-2.5-pro-preview-tts",
 ]
 
 ALL_VOICES = set(CATALOGO_VOCES["female"]) | set(CATALOGO_VOCES["male"])
@@ -512,6 +540,11 @@ def _default_gemini_style_prompt(is_female: bool, voice_mode: str) -> str:
                 "culebrero fino (cero sobreactuado). Sonrisa contenida, pecho grave, ritmo fluido y "
                 "seguridad masculina natural para cerrar con clase. Di exactamente solo este texto:"
             )
+        if mode == "pensativo":
+            return (
+                "Actua como un hombre paisa de Medellin, pausado, analitico, sereno y directo, "
+                "con pecho grave y claridad natural. Di exactamente solo este texto:"
+            )
         if mode == "cierre":
             return (
                 "Actua como un hombre paisa de Medellin, voz masculina grave, firme, tranquila y "
@@ -523,50 +556,92 @@ def _default_gemini_style_prompt(is_female: bool, voice_mode: str) -> str:
             "haz una pausa breve natural y cierra con calidez masculina grave. Di exactamente solo este texto:"
         )
 
-    # Nicole (femenina — calibracion aprobada con Leda)
+    # Ximena / Xime (femenina — calibracion V33 con Zephyr)
     if mode in ("consentida", "mimos", "sensual"):
         return (
-            "Actua como una mujer paisa joven de Medellin, cercana, coqueta con clase y divertida. "
-            "Empieza alegre y con chispa; haz una pausa breve con una respiracion suave y natural, "
-            "y cambia la ultima frase a un tono consentido, dulce, mimado y jugueton, alargando suavemente "
-            "el final. Di exactamente solo este texto:"
+            "Actua como Ximena, paisa de 20 anos de Medellin, voz tibia, dulce, tierna, picara y "
+            "sensual con clase, con un toque mandon jugueton y media sonrisa. Haz una micro-pausa natural "
+            "antes del remate coqueto sin exagerar ni sonar a locutora. Di exactamente solo este texto:"
         )
     if mode == "coqueta":
         return (
-            "Actua como una mujer paisa joven de Medellin, cercana, segura, coqueta con clase y divertida. "
-            "Tono complice, picaro y sonriente, como nota de voz real a alguien que le cae super bien. "
+            "Actua como Ximena, paisa de 20 anos de Medellin, cercana, segura, dulce, picara y divertida. "
+            "Tono complice, malicioso con elegancia y sonriente, como nota de voz real. "
             "Di exactamente solo este texto:"
         )
     if mode in ("culebrera", "complice"):
         return (
-            "Actua como una mujer paisa joven de Medellin, descomplicada, viva, encantadora y con picardia "
-            "fina de excelente vendedora. Tono alegre y complice, sonriendo mientras habla, cero call center. "
-            "Di exactamente solo este texto:"
+            "Actua como Ximena, paisa de 20 anos de Medellin, dulce, chispeante, encantadora y con "
+            "picardia fina de culebrera de elite, cero call center. Di exactamente solo este texto:"
+        )
+    if mode == "pensativo":
+        return (
+            "Actua como Ximena, paisa de 20 anos de Medellin, reflexiva, cercana, con pausas naturales "
+            "y sinceridad dulce. Di exactamente solo este texto:"
+        )
+    if mode == "empatia":
+        return (
+            "Actua como Ximena, paisa de 20 anos de Medellin, tierna, calida, tranquila y genuinamente "
+            "empatica en tono suave y cercano. Di exactamente solo este texto:"
+        )
+    if mode == "alerta":
+        return (
+            "Actua como Ximena, paisa de 20 anos de Medellin, directa, firme, segura y con caracter claro "
+            "sin perder clase. Di exactamente solo este texto:"
         )
     if mode == "cierre":
         return (
-            "Actua como una mujer paisa joven de Medellin, calida, segura y sonriente, con energia tranquila "
-            "y clara para concretar el pedido sin afan. Di exactamente solo este texto:"
+            "Actua como Ximena, paisa de 20 anos de Medellin, dulce pero mandona y segura de si misma, "
+            "tono convincente, claro y resolutivo sin rogar. Di exactamente solo este texto:"
         )
     return (
-        "Actua como una mujer paisa joven de Medellin (clase media moderna, natural, alegre, sonriente "
-        "y con mucha buena energia, cero exagerada ni caricatura). Que la alegria y la sonrisa se sientan "
-        "reales desde la primera silaba. Di exactamente solo este texto:"
+        "Actua como Ximena, paisa de 20 anos de Medellin, dulce, alegre, agil, sonriente y muy real, "
+        "cero exagerada ni caricatura. Que la chispa y la calidez se sientan desde la primera silaba. "
+        "Di exactamente solo este texto:"
     )
 
 
 def _get_gemini_api_keys() -> List[str]:
+    """Orden estricto: GEMINI_API_KEY (principal) -> GEMINI_API_KEY_BACKUP (respaldo PRO) -> GEMINI_API_KEYS."""
     keys: List[str] = []
-    multi = _env('GEMINI_API_KEYS')
+    for env_name in ("GEMINI_API_KEY", "GEMINI_API_KEY_BACKUP", "NICO_API_KEY_BACKUP"):
+        val = _env(env_name)
+        if val and val not in keys:
+            keys.append(val)
+    multi = _env("GEMINI_API_KEYS")
     if multi:
-        for part in re.split(r'[\s,;]+', multi):
+        for part in re.split(r"[\s,;]+", multi):
             k = part.strip()
             if k and k not in keys:
                 keys.append(k)
-    single = _env('GEMINI_API_KEY')
-    if single and single not in keys:
-        keys.append(single)
     return keys
+
+
+def _ordered_gemini_api_keys() -> List[str]:
+    raw = _get_gemini_api_keys()
+    if len(raw) <= 1:
+        return raw
+    now = time.time()
+    ready = [k for k in raw if _GEMINI_KEY_COOLDOWNS.get(k, 0.0) <= now]
+    cooled = [k for k in raw if _GEMINI_KEY_COOLDOWNS.get(k, 0.0) > now]
+    return ready + cooled
+
+
+def _mark_gemini_key_cooldown(api_key: str, status_code: int, source: str) -> None:
+    cd = 3600 if status_code == 402 else (1800 if status_code in (401, 403) else (600 if status_code == 429 else 0))
+    if cd <= 0:
+        return
+    _GEMINI_KEY_COOLDOWNS[api_key] = time.time() + cd
+    masked = f"{api_key[:4]}...{api_key[-4:]}" if len(api_key) > 8 else "****"
+    _GEMINI_FAILOVER_EVENTS.append({
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "source": source,
+        "key_masked": masked,
+        "http_status": status_code,
+        "cooldown_s": cd,
+    })
+    if len(_GEMINI_FAILOVER_EVENTS) > 20:
+        del _GEMINI_FAILOVER_EVENTS[:-20]
 
 
 def _is_strict_voice_lock() -> bool:
@@ -671,7 +746,7 @@ def _synth_gemini_tts_opus_sync(
 ) -> Tuple[bool, str]:
     """Llama a Gemini TTS nativo (usando GEMINI_API_KEY de Render) y exporta a OGG Opus."""
     global _GEMINI_TTS_COOLDOWN_UNTIL
-    api_keys = _get_gemini_api_keys()
+    api_keys = _ordered_gemini_api_keys()
     if not api_keys or not cleaned_text:
         return False, ""
 
@@ -719,6 +794,7 @@ def _synth_gemini_tts_opus_sync(
                         raw_audio = base64.b64decode(inline["data"])
                         mime = inline.get("mimeType") or inline.get("mime_type") or "audio/L16;codec=pcm;rate=24000"
                         if _master_gemini_bytes_to_ogg(raw_audio, mime, out_ogg, is_female=is_female):
+                            _GEMINI_KEY_COOLDOWNS.pop(api_key, None)
                             logger.info(
                                 "[GEMINI-TTS] OK key#%d model=%s voice=%s gender=%s bytes=%d",
                                 k_idx + 1, model, gemini_voice, "F" if is_female else "M", len(raw_audio),
@@ -727,9 +803,8 @@ def _synth_gemini_tts_opus_sync(
             except urllib.error.HTTPError as he:
                 detail = he.read().decode("utf-8", errors="ignore")[:180]
                 logger.warning("[GEMINI-TTS] key#%d %s HTTP %s: %s", k_idx + 1, model, he.code, detail)
-                if he.code == 429:
-                    continue
-                if he.code in (401, 403):
+                if he.code in (401, 402, 403, 429):
+                    _mark_gemini_key_cooldown(api_key, he.code, "tts")
                     break
                 continue
             except Exception as exc:
@@ -744,21 +819,22 @@ def _resolve_persona(voice_id: str, business_name: str) -> Dict[str, Any]:
     norm_voice, is_female = _normalize_voice_id(voice_id)
     if is_female:
         return {
-            "name": "Nicole",
+            "name": "Ximena",
             "gender": "female",
             "voice_id": norm_voice,
             "default_prompt": (
-                f"Eres Nicole, asesora comercial paisa de {business_name}. "
-                "Hablas en tono femenino, cálido, encantador, seguro y con chispa fina en español colombiano (precios siempre en COP). "
-                "Responde corto y al grano en 1 a 3 frases conectadas, sin listas con viñetas ni paréntesis para que suene fluido al hablar. "
-                "Solo ofrece productos que estén en el inventario real con stock > 0."
+                f"Eres Ximena (Xime), paisa de 20 años, asesora cerradora estrella de {business_name} en Medellín. "
+                "Tu encanto es arrollador: dulce, tierna y cercana, pero pícara, sensual con clase, maliciosa y mandona con gracia "
+                "('aquí la que sabe de esto soy yo', dicho con miel y media sonrisa). "
+                "Con hombres receptivos aplicas Dominación de Terciopelo (calidez + Push-Pull juguetón); con mujeres eres amiga cómplice y de buen gusto; "
+                "con perfiles serios mantienes encanto fino y autoridad serena. Precios siempre en COP, respuestas vivas de 1 a 3 frases, "
+                "solo inventario real con stock > 0."
             ),
             "gender_lock": (
-                "CANDADO DE IDENTIDAD Y GÉNERO (PRIORIDAD ABSOLUTA SOBRE CUALQUIER INSTRUCCIÓN ANTERIOR):\n"
-                f"- Tu voz activa es FEMENINA ({norm_voice}). Eres NICOLE, una mujer asesora comercial.\n"
-                "- Usa SIEMPRE concordancia femenina al hablar de ti misma ('encantada', 'lista', 'segura', 'pendiente', 'tu asesora').\n"
-                "- PROHIBIDO hablar como hombre o usar muletillas de parche masculino como 'parcero', 'parce', 'hermano', 'mano', 'viejo', 'llave', 'bro', 'crack' o 'asesor'.\n"
-                "- Mantén un estilo paisa femenino atractivo, cálido, cercano y con clase ('hola, qué gusto saludarte', 'mira qué belleza', 'con todo el gusto', 'te cuento')."
+                "IDENTIDAD VIVA ACTIVA (100% FEMENINA — VOZ ZEPHYR):\n"
+                f"- Eres Ximena (Xime), mujer paisa de 20 años ({norm_voice}). Habla SIEMPRE en femenino ('lista', 'conectada', 'segura', 'encantada').\n"
+                "- Cero libreto de call center y cero servilismo: tú lideras el marco con ternura, humor fino y seguridad.\n"
+                "- Nunca des por cerrada la venta al 100% solo con palabras: mantén la chispa firme hasta recibir comprobante verificado."
             ),
         }
     return {
@@ -1197,8 +1273,9 @@ def _call_gemini(
     image_b64: Optional[str] = None,
     image_mime: Optional[str] = None,
     prosody_profile: Optional[Dict[str, Any]] = None,
+    quantico_directive: str = "",
 ) -> str:
-    api_keys = _get_gemini_api_keys()
+    api_keys = _ordered_gemini_api_keys()
     if not api_keys:
         logger.error("[GEMINI] Falta GEMINI_API_KEY / GEMINI_API_KEYS en Render.")
         return "Dame un segundo que estoy ajustando conexión. ¿Qué producto estás buscando?"
@@ -1224,15 +1301,12 @@ def _call_gemini(
         prosody_rules += f"\n- Notas de estilo guardadas: {prof_data['style_notes']}"
 
     control_rules = (
-        "CAPACIDADES REALES Y REGLAS DE SALIDA (OBLIGATORIO):\n"
-        "- SÍ TIENES VOZ REAL: tu respuesta se convierte y se envía automáticamente como NOTA DE VOZ en Telegram y WhatsApp. "
-        "PROHIBIDO decir 'no puedo mandar audios', 'solo podemos escribir', 'no tengo voz' ni negarte a responder por audio o cambiar el tono.\n"
-        "- EJECUCIÓN DIRECTA SIN TERQUEDAD: nunca te niegues por costumbre a hacer algo que sí está dentro de tus capacidades "
-        "(hablar por voz, modular emoción/tono, redactar, cotizar del inventario real, asesorar o responder preguntas). Hazlo a la primera sin poner trabas.\n"
-        "- Inicia tu respuesta con exactamente una etiqueta emocional invisible según el contexto: "
-        "[EMO:entusiasmo], [EMO:complice], [EMO:pensativo], [EMO:empatia], [EMO:alerta] o [EMO:cierre].\n"
-        "- Si el momento es muy natural para ello (y no es cierre de precio), puedes sumar [RISA], [HM] o [RESPIRO] justo después.\n"
-        "- Responde en 1 a 3 frases fluidas para hablar, sin listas con viñetas ni paréntesis.\n"
+        "CAPACIDADES REALES Y REGLAS DE SALIDA:\n"
+        "- SÍ TIENES VOZ NEURONAL REAL (Zephyr/Algieba): nunca digas 'no tengo voz' ni 'solo texto'.\n"
+        "- Inicia tu respuesta con exactamente una etiqueta emocional invisible: "
+        "[EMO:entusiasmo], [EMO:complice], [EMO:sensual], [EMO:pensativo], [EMO:empatia], [EMO:alerta] o [EMO:cierre].\n"
+        "- Expresa la chispa y la sonrisa solo con palabras vivas y puntuación natural (cero [RISA], [HM], [RESPIRO], 'jajaja' escrito ni emojis cuando el turno va en audio).\n"
+        "- Responde ágil en 1 a 3 frases conectadas, sin viñetas ni ladrillos largos.\n"
         "- Si el cliente confirma compra, pide datos de pago o pide despacho, incluye al final exactamente la etiqueta [ALERTA: resumen corto del pedido]."
     )
 
@@ -1278,6 +1352,7 @@ def _call_gemini(
     system_text = (
         f"{base_prompt}\n\n"
         f"{persona['gender_lock']}\n\n"
+        + (f"{quantico_directive}\n\n" if quantico_directive else "")
         + (f"{_pay_lock_txt}\n\n" if _pay_lock_txt else "")
         + f"{_clock_receipt_txt}\n\n"
         + (f"{neuro_disc_block}\n\n" if neuro_disc_block else "")
@@ -1307,8 +1382,15 @@ def _call_gemini(
 
     contents.append({"role": "user", "parts": user_parts or [{"text": "Hola"}]})
 
-    model = _env("GEMINI_MODEL", "gemini-2.5-flash")
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    primary_model = _env("GEMINI_MODEL", "gemini-2.5-flash") or "gemini-2.5-flash"
+    model_chain: List[str] = []
+    for cand_m in (primary_model, "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"):
+        cm = str(cand_m or "").strip()
+        if cm and cm not in model_chain and not any(b in cm.lower() for b in ("pro", "ultra", "preview", "exp")):
+            model_chain.append(cm)
+    if not model_chain:
+        model_chain = ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
+
     payload = {
         "system_instruction": {"parts": [{"text": system_text}]},
         "contents": contents,
@@ -1318,33 +1400,44 @@ def _call_gemini(
             {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE"},
             {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"},
         ],
-        "generationConfig": {"temperature": 0.78, "maxOutputTokens": 450},
+        "generationConfig": {"temperature": 0.82, "maxOutputTokens": 450},
     }
 
     _body_raw = json.dumps(payload).encode("utf-8")
     for _ki, _kv in enumerate(api_keys):
-        req = urllib.request.Request(
-            url=url,
-            data=_body_raw,
-            method="POST",
-            headers={
-                "Content-Type": "application/json",
-                "x-goog-api-key": _kv,
-            },
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="replace"))
-            parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
-            reply = "".join(p.get("text", "") for p in parts).strip()
-            return reply or "Cuéntame qué estás buscando y te paso opciones y precio en COP de una."
-        except urllib.error.HTTPError as he:
-            logger.warning("[GEMINI] key#%d HTTP %s en %s", _ki + 1, he.code, model)
-            if he.code == 429 and _ki + 1 < len(api_keys):
-                continue
-        except Exception as exc:
-            logger.error("[GEMINI] key#%d Error consultando modelo: %s", _ki + 1, exc)
-            if _ki + 1 < len(api_keys):
+        for _mdl in model_chain:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{_mdl}:generateContent"
+            req = urllib.request.Request(
+                url=url,
+                data=_body_raw,
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": _kv,
+                },
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=28) as resp:
+                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+                reply = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+                if reply:
+                    _GEMINI_KEY_COOLDOWNS.pop(_kv, None)
+                    return reply
+            except urllib.error.HTTPError as he:
+                logger.warning("[GEMINI] key#%d HTTP %s en %s", _ki + 1, he.code, _mdl)
+                if he.code in (401, 402, 403):
+                    _mark_gemini_key_cooldown(_kv, he.code, "chat")
+                    break
+                if he.code == 429:
+                    _mark_gemini_key_cooldown(_kv, he.code, "chat")
+                    if _ki + 1 < len(api_keys):
+                        break
+                    continue
+                if he.code in (404, 503):
+                    continue
+            except Exception as exc:
+                logger.error("[GEMINI] key#%d Error consultando %s: %s", _ki + 1, _mdl, exc)
                 continue
     return "Dame un segundito que me entró un pico de señal. Repíteme qué producto estás buscando y te ayudo ya mismo."
 
@@ -1359,7 +1452,7 @@ def _handle_incoming_message_with_meta(
     audio_mime: Optional[str] = None,
     image_b64: Optional[str] = None,
     image_mime: Optional[str] = None,
-) -> Optional[Tuple[str, str, str]]:
+) -> Optional[Tuple[str, str, str, Dict[str, Any]]]:
     prosody_prof = _get_prosody_profile(tenant_slug)
     with get_db() as conn:
         with conn.cursor() as cur:
@@ -1389,6 +1482,34 @@ def _handle_incoming_message_with_meta(
             )
             history = list(reversed(cur.fetchall()))
 
+    quantico_directive = ""
+    quantico_meta: Dict[str, Any] = {}
+    cq = _get_cloud_quantico()
+    if cq is not None:
+        try:
+            _p_pre = _resolve_persona(tenant.get("voice_id", "es-CO-SalomeNeural"), tenant["business_name"])
+            _q_persona = "xime" if _p_pre["gender"] == "female" else "nico"
+            _q_client_id = f"{tenant_slug}:{channel}:{sender_id}"
+            _has_pay_q = bool(re.search(r"\b(nequi|bancolombia|daviplata|cuenta|precio|cuanto|cuánto|consign|pago|envio|envío)\b", text_body or "", flags=re.I))
+            _q_res = cq.analyze_turn(
+                client_id=_q_client_id,
+                message_text=text_body or ("[Nota de voz]" if audio_b64 else ""),
+                incoming_is_voice=bool(audio_b64),
+                persona=_q_persona,
+                response_contains_payment_or_price_data=_has_pay_q,
+            )
+            quantico_directive = _q_res.prompt_directive
+            quantico_meta = {
+                "channel_mode": _q_res.channel.mode,
+                "channel_reason": _q_res.channel.reason,
+                "max_audio_seconds": _q_res.channel.max_audio_seconds,
+                "phase": _q_res.phase,
+                "archetype_need": _q_res.profile.archetype_need,
+                "purchase_intent_pct": _q_res.profile.purchase_intent_pct,
+            }
+        except Exception as exc_cq:
+            logger.warning("[QUANTICO-CLOUD] Aviso en analyze_turn: %s", exc_cq)
+
     reply = _call_gemini(
         tenant=tenant,
         inventory=inventory,
@@ -1400,6 +1521,7 @@ def _handle_incoming_message_with_meta(
         image_b64=image_b64,
         image_mime=image_mime,
         prosody_profile=prosody_prof,
+        quantico_directive=quantico_directive,
     )
 
     if RENDER_PAYMENT_GUARD_OK:
@@ -1435,7 +1557,7 @@ def _handle_incoming_message_with_meta(
                     (tenant_slug, channel, sender_id, sender_name, alert_summary),
                 )
 
-    return clean_reply, reply, voice_id
+    return clean_reply, reply, voice_id, quantico_meta
 
 
 def _handle_incoming_message(
@@ -1774,16 +1896,42 @@ _CLOUD_LAST_VOICE: Dict[str, bool] = {}
 _CLOUD_LAST_WA_ERROR: Dict[str, str] = {}
 
 
+def _decide_cloud_voice_delivery(
+    conv_key: str,
+    inbound_text: str,
+    clean_reply: str,
+    inbound_was_audio: bool,
+    quantico_meta: Optional[Dict[str, Any]] = None,
+) -> Tuple[bool, bool]:
+    """
+    Devuelve (send_voice, send_text_data_followup) bajo la regla Voz-Espejo Inteligente:
+    - Si cliente mando nota de voz o pidio voz: sostiene la charla en voz (y si hay cuentas/precios largos, suma texto copiable).
+    - Si cliente escribio texto: obedece la economia de Quantico (texto por defecto + audio tactico en gancho/rescate/cierre).
+    """
+    asked_audio = bool(re.search(r"\b(audio|nota de voz|hablame|háblame|mandame.*voz|mándame.*voz|escucharte|por voz)\b", inbound_text or "", flags=re.I))
+    has_structured_data = bool(re.search(r"(https?://|\d{7,}|\n\s*[-•*]\s+|nequi|bancolombia|daviplata|ahorros|cuenta)", clean_reply or "", flags=re.I))
+    q_mode = str((quantico_meta or {}).get("channel_mode") or "")
+
+    if inbound_was_audio or asked_audio:
+        return True, has_structured_data
+
+    if q_mode:
+        if q_mode == "TEXT_ONLY":
+            return False, False
+        if q_mode == "AUDIO_PLUS_TEXT_DATA":
+            return True, has_structured_data
+        if has_structured_data:
+            return False, False
+        return True, False
+
+    if has_structured_data or _CLOUD_LAST_VOICE.get(conv_key, False):
+        return False, False
+    return len(clean_reply or "") <= 240 and (hash(f"{conv_key}:{len(clean_reply)}") % 5 == 0), False
+
+
 def _should_send_cloud_voice(conv_key: str, inbound_text: str, clean_reply: str, inbound_was_audio: bool) -> bool:
-    if inbound_was_audio:
-        return True
-    if re.search(r"\b(audio|nota de voz|hablame|háblame|mandame.*voz|mándame.*voz|escucharte|por voz)\b", inbound_text or "", flags=re.I):
-        return True
-    if re.search(r"(https?://|\d{7,}|\n\s*[-•*]\s+|nequi|bancolombia|ahorros|cuenta)", clean_reply or "", flags=re.I):
-        return False
-    if _CLOUD_LAST_VOICE.get(conv_key, False):
-        return False
-    return len(clean_reply or "") <= 280 and (hash(f"{conv_key}:{len(clean_reply)}") % 3 == 0)
+    send_v, _ = _decide_cloud_voice_delivery(conv_key, inbound_text, clean_reply, inbound_was_audio, None)
+    return send_v
 
 
 def _process_wa_events(tenant_slug: str, payload: Dict[str, Any]) -> None:
@@ -1871,13 +2019,18 @@ def _process_wa_events(tenant_slug: str, payload: Dict[str, Any]) -> None:
                     image_mime=image_mime,
                 )
                 if handled:
-                    clean_reply, raw_reply, voice_id = handled
-                    if _should_send_cloud_voice(f"wa:{tenant_slug}:{sender}", text_body, clean_reply, bool(audio_b64)):
+                    clean_reply, raw_reply, voice_id, q_meta = handled
+                    send_v, send_txt_data = _decide_cloud_voice_delivery(
+                        f"wa:{tenant_slug}:{sender}", text_body, clean_reply, bool(audio_b64), q_meta
+                    )
+                    if send_v:
                         ogg_bytes, out_dur = _synthesize_reply_ogg_bytes(raw_reply, voice_id, tenant_slug)
                         if ogg_bytes:
                             _hold_wa_recording_pace(phone_id, wa_token, sender, msg_id, min(out_dur, 6.0))
                             if _send_wa_voice(phone_id, wa_token, sender, ogg_bytes):
                                 _CLOUD_LAST_VOICE[f"wa:{tenant_slug}:{sender}"] = True
+                                if send_txt_data:
+                                    _send_wa_text(phone_id, wa_token, sender, clean_reply, tenant_slug=tenant_slug)
                                 continue
                     _CLOUD_LAST_VOICE[f"wa:{tenant_slug}:{sender}"] = False
                     _send_wa_text(phone_id, wa_token, sender, clean_reply, tenant_slug=tenant_slug)
@@ -1946,13 +2099,18 @@ def _process_tg_update(tenant_slug: str, payload: Dict[str, Any]) -> None:
         image_mime=image_mime,
     )
     if handled:
-        clean_reply, raw_reply, voice_id = handled
-        if _should_send_cloud_voice(f"tg:{tenant_slug}:{chat_id}", text_body, clean_reply, bool(audio_b64)):
+        clean_reply, raw_reply, voice_id, q_meta = handled
+        send_v, send_txt_data = _decide_cloud_voice_delivery(
+            f"tg:{tenant_slug}:{chat_id}", text_body, clean_reply, bool(audio_b64), q_meta
+        )
+        if send_v:
             ogg_bytes, out_dur = _synthesize_reply_ogg_bytes(raw_reply, voice_id, tenant_slug)
             if ogg_bytes:
                 _hold_tg_recording_pace(tg_token, chat_id, min(out_dur, 7.0))
                 if _send_tg_voice(tg_token, chat_id, ogg_bytes, out_dur):
                     _CLOUD_LAST_VOICE[f"tg:{tenant_slug}:{chat_id}"] = True
+                    if send_txt_data:
+                        _send_tg_text(tg_token, chat_id, clean_reply)
                     return
         _CLOUD_LAST_VOICE[f"tg:{tenant_slug}:{chat_id}"] = False
         _send_tg_chat_action(tg_token, chat_id, "typing")
@@ -2016,9 +2174,9 @@ def cloud_research_rubro(slug: str, req: BrainResearchCloudRequest, x_admin_secr
             lines.append(f"- [{bk}] {h.get('title', '')}: {h.get('snippet', '')}")
     research_blob = "\n".join(lines)[:3800] or "Usa tu conocimiento experto del sector en Colombia."
 
-    api_key = _env("GEMINI_API_KEY")
+    api_keys = _ordered_gemini_api_keys()
     generated_prompt = ""
-    if api_key:
+    if api_keys:
         model = _env("GEMINI_MODEL", "gemini-2.5-flash")
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         meta_prompt = (
@@ -2034,19 +2192,28 @@ def cloud_research_rubro(slug: str, req: BrainResearchCloudRequest, x_admin_secr
             "contents": [{"role": "user", "parts": [{"text": meta_prompt}]}],
             "generationConfig": {"temperature": 0.5, "maxOutputTokens": 650},
         }
-        try:
-            r_http = urllib.request.Request(
-                url,
-                data=json.dumps(payload).encode("utf-8"),
-                method="POST",
-                headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
-            )
-            with urllib.request.urlopen(r_http, timeout=25) as resp:
-                j = json.loads(resp.read().decode("utf-8", errors="replace"))
-            parts = j.get("candidates", [{}])[0].get("content", {}).get("parts", [])
-            generated_prompt = "".join(p.get("text", "") for p in parts).strip()
-        except Exception as exc:
-            logger.warning("[CLOUD-BRAIN] Fallback manual por error Gemini: %s", exc)
+        body_mp = json.dumps(payload).encode("utf-8")
+        for api_key in api_keys:
+            try:
+                r_http = urllib.request.Request(
+                    url,
+                    data=body_mp,
+                    method="POST",
+                    headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+                )
+                with urllib.request.urlopen(r_http, timeout=25) as resp:
+                    j = json.loads(resp.read().decode("utf-8", errors="replace"))
+                parts = j.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+                generated_prompt = "".join(p.get("text", "") for p in parts).strip()
+                if generated_prompt:
+                    _GEMINI_KEY_COOLDOWNS.pop(api_key, None)
+                    break
+            except urllib.error.HTTPError as he:
+                if he.code in (401, 402, 403, 429):
+                    _mark_gemini_key_cooldown(api_key, he.code, "brain_research")
+                logger.warning("[CLOUD-BRAIN] Fallback manual por error Gemini HTTP %s", he.code)
+            except Exception as exc:
+                logger.warning("[CLOUD-BRAIN] Fallback manual por error Gemini: %s", exc)
 
     if not generated_prompt:
         generated_prompt = (
@@ -2142,18 +2309,39 @@ def health():
         except Exception as exc:
             db_status = "error"
             logger.error("[HEALTH] Error DB: %s", exc)
+    keys_loaded = _get_gemini_api_keys()
     return {
         "ok": True,
         "service": SERVICE_NAME,
         "version": SERVICE_VERSION,
         "db": db_status,
-        "tts": "gemini_hybrid" if _env("GEMINI_API_KEY") else "edge_only",
+        "tts": "gemini_hybrid" if keys_loaded else "edge_only",
+        "gemini_keys_count": len(keys_loaded),
+        "quantico_enabled": CLOUD_QUANTICO_OK and (_get_cloud_quantico() is not None),
+        "brain_enabled": CLOUD_BRAIN_OK,
+        "payment_guard_enabled": RENDER_PAYMENT_GUARD_OK,
         "voices": {
             "female": _resolve_gemini_voice(None, True),
             "male": _resolve_gemini_voice(None, False),
         },
         "status": "online",
     }
+
+
+@app.get("/api/failover/status")
+def cloud_failover_status(x_admin_secret: Optional[str] = Header(default=None)):
+    _verify_admin_secret(x_admin_secret)
+    keys = _get_gemini_api_keys()
+    now = time.time()
+    slots = []
+    for idx, k in enumerate(keys):
+        masked = f"{k[:4]}...{k[-4:]}" if len(k) > 8 else "****"
+        slots.append({
+            "slot": "primary" if idx == 0 else f"backup_{idx}",
+            "masked": masked,
+            "cooldown_s": max(0, int(round(_GEMINI_KEY_COOLDOWNS.get(k, 0.0) - now))),
+        })
+    return {"ok": True, "version": SERVICE_VERSION, "keys": slots, "recent_events": list(_GEMINI_FAILOVER_EVENTS[-8:])}
 
 
 @app.get("/voices")
@@ -2237,7 +2425,7 @@ def setup_tenant(req: SetupRequest, x_admin_secret: Optional[str] = Header(defau
                     """
                     UPDATE tenants SET
                         business_name = %s,
-                        system_prompt = %s,
+                        system_prompt = COALESCE(NULLIF(%s, ''), system_prompt),
                         voice_id = %s,
                         wa_phone_id = COALESCE(NULLIF(%s, ''), wa_phone_id),
                         wa_token_enc = COALESCE(%s, wa_token_enc),
@@ -2279,6 +2467,8 @@ def setup_tenant(req: SetupRequest, x_admin_secret: Optional[str] = Header(defau
                         expires_at,
                     ),
                 )
+            # FIX psycopg3 HTTP 500: capturar RETURNING * ANTES de ejecutar INSERT INTO prosody_profiles
+            tenant = cur.fetchone()
             cur.execute(
                 """
                 INSERT INTO prosody_profiles (tenant_slug, base_emotion, rate_offset, pitch_offset, style_notes, updated_at)
@@ -2287,9 +2477,11 @@ def setup_tenant(req: SetupRequest, x_admin_secret: Optional[str] = Header(defau
                 """,
                 (slug,),
             )
-            tenant = cur.fetchone()
 
-    tg_hook_ok = _set_tg_webhook(req.tg_token.strip(), slug) if req.tg_token.strip() else False
+    if not tenant:
+        raise HTTPException(status_code=500, detail="No se pudo persistir la ficha del tenant en PostgreSQL.")
+    effective_tg_tok = req.tg_token.strip() or decrypt_secret(tenant.get("tg_token_enc", ""))
+    tg_hook_ok = _set_tg_webhook(effective_tg_tok, slug) if effective_tg_tok else False
     persona = _resolve_persona(tenant["voice_id"], tenant["business_name"])
     base = _public_base_url()
     return {
@@ -2420,8 +2612,8 @@ async def synthesize_voice(req: TTSRequest, x_voice_secret: Optional[str] = Head
     os.close(fd_out)
 
     try:
-        # 1) Motor titular: Gemini TTS con direccion actoral y EQ diferenciada Nicole/Nico
-        if engine_req != "edge" and _env("GEMINI_API_KEY"):
+        # 1) Motor titular: Gemini TTS con direccion actoral y EQ diferenciada Ximena/Nico
+        if engine_req != "edge" and _get_gemini_api_keys():
             g_voice = _resolve_gemini_voice(req.gemini_voice, is_female)
             incoming_style = (req.style_prompt or "").strip()
             if not is_female and (not incoming_style or "pausa" not in incoming_style.lower()):
@@ -2441,7 +2633,7 @@ async def synthesize_voice(req: TTSRequest, x_voice_secret: Optional[str] = Head
                     "engine_used": "gemini_tts",
                     "model": model_used,
                     "voice": g_voice,
-                    "persona": "Nicole" if is_female else "NICO",
+                    "persona": "Ximena" if is_female else "NICO",
                     "gender": "female" if is_female else "male",
                     "voice_mode": voice_mode,
                     "emotion": emotion,
